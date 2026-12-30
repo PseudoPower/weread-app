@@ -3966,15 +3966,19 @@ static ikb_err_t wra_init(void **out_ctx, const ibr_host_t *host) {
     }
     if (host->cache_dir != NULL && host->cache_dir[0] != '\0') {
         snprintf(ctx->cache_dir, sizeof(ctx->cache_dir), "%s", host->cache_dir);
+        bool st_admitted = false;
         void *stok = NULL;
         if (wra_storage_begin(ctx, &stok)) {
+            st_admitted = true;
             (void)wr_store_ensure_dir(ctx->cache_dir);
-            if (host->pal->fs.recover_dir != NULL) {
-                (void)host->pal->fs.recover_dir(host->pal->fs.ctx, ctx->cache_dir);
-            } else {
+            if (host->pal->fs.recover_dir == NULL) {
                 (void)wr_ikb_recover_atomic_files(ctx->cache_dir);
             }
             wra_storage_end(ctx, stok);
+        }
+        if (st_admitted && host->pal->fs.recover_dir != NULL) {
+            /* pal->fs.recover_dir manages its own storage transaction (zero nesting). */
+            (void)host->pal->fs.recover_dir(host->pal->fs.ctx, ctx->cache_dir);
         }
         int kn = snprintf(ctx->kv_path, sizeof(ctx->kv_path), "%s/session.kv", ctx->cache_dir);
         if (kn <= 0 || (size_t)kn >= sizeof(ctx->kv_path)) {
