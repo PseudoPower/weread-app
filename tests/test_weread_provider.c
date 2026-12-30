@@ -1552,6 +1552,21 @@ static void test_in_reader_merge_slice_reload_and_corrupt_prefetch_guard(void) {
     CHECK(ibr_pal_posix_pending_io_count(pal_p) == 0u);
     ibr_pal_posix_set_manual_io(pal_p, false);
 
+    /* 4C (Logout Hygiene): Explicit WRA_ACT_LOGOUT MUST remove .vid markers so a
+     * subsequent attach_client / fresh shell restart stays on AUTH_MODAL and does
+     * NOT zombie-relogin with synthetic access_token="offline"! */
+    CHECK(prov->on_action(pctx, WRA_ACT_LOGOUT) == IKB_OK);
+    CHECK(ibr_shell_present_if_needed(shell) == IKB_OK);
+    CHECK(ibr_shell_active_view_kind(shell) == IBR_VIEW_MODAL);
+
+    wr_hal_t fresh_hal = ihal;
+    wr_client_t *fresh_c = wr_client_create(&fresh_hal, NULL);
+    CHECK(fresh_c != NULL && !wr_client_is_logged_in(fresh_c));
+    CHECK(weread_provider_attach_client(pctx, fresh_c, true) == IKB_OK);
+    CHECK(!wr_client_is_logged_in(fresh_c));
+    CHECK(ibr_shell_present_if_needed(shell) == IKB_OK);
+    CHECK(ibr_shell_active_view_kind(shell) == IBR_VIEW_MODAL);
+
     wr_client_destroy(ic);
     ibr_shell_destroy(shell);
     ibr_pal_posix_destroy(pal_p);

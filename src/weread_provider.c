@@ -775,6 +775,49 @@ static void save_account_vid_marker(wra_ctx_t *ctx) {
     }
 }
 
+/* Caller holds ctx->client_lock. Removes .vid / session.json markers so explicit
+ * logout or a server-kicked session cannot zombie-relogin on subsequent attach. */
+static void clear_account_vid_marker(wra_ctx_t *ctx) {
+    if (ctx == NULL || ctx->cache_dir[0] == '\0') {
+        return;
+    }
+    if (ctx->client != NULL
+        && wr_store_account_dir(ctx->client, ctx->ui_path_a, sizeof(ctx->ui_path_a)) == WR_OK) {
+        int n = snprintf(ctx->ui_path_b, sizeof(ctx->ui_path_b), "%s/.vid", ctx->ui_path_a);
+        if (n > 0 && (size_t)n < sizeof(ctx->ui_path_b)) {
+            (void)remove(ctx->ui_path_b);
+        }
+        n = snprintf(ctx->ui_path_b, sizeof(ctx->ui_path_b), "%s/session.json", ctx->ui_path_a);
+        if (n > 0 && (size_t)n < sizeof(ctx->ui_path_b)) {
+            (void)remove(ctx->ui_path_b);
+        }
+    }
+    int rn = snprintf(ctx->ui_path_b, sizeof(ctx->ui_path_b), "%s/session.json", ctx->cache_dir);
+    if (rn > 0 && (size_t)rn < sizeof(ctx->ui_path_b)) {
+        (void)remove(ctx->ui_path_b);
+    }
+    DIR *dir = opendir(ctx->cache_dir);
+    if (dir != NULL) {
+        struct dirent *de = NULL;
+        while ((de = readdir(dir)) != NULL) {
+            if (de->d_name[0] == '.') {
+                continue;
+            }
+            int sn = snprintf(ctx->ui_path_b, sizeof(ctx->ui_path_b),
+                              "%s/%s/.vid", ctx->cache_dir, de->d_name);
+            if (sn > 0 && (size_t)sn < sizeof(ctx->ui_path_b)) {
+                (void)remove(ctx->ui_path_b);
+            }
+            sn = snprintf(ctx->ui_path_b, sizeof(ctx->ui_path_b),
+                          "%s/%s/session.json", ctx->cache_dir, de->d_name);
+            if (sn > 0 && (size_t)sn < sizeof(ctx->ui_path_b)) {
+                (void)remove(ctx->ui_path_b);
+            }
+        }
+        (void)closedir(dir);
+    }
+}
+
 static void auto_restore_offline_account(wra_ctx_t *ctx) {
     if (ctx == NULL || ctx->client == NULL || ctx->cache_dir[0] == '\0'
         || wr_client_is_logged_in(ctx->client)) {
@@ -2559,6 +2602,7 @@ static ikb_err_t wra_on_action(void *raw_ctx, uint32_t action_id) {
         detach_client_from_all_docs(ctx);
         if (ctx->client != NULL) {
             wra_mutex_lock(&ctx->client_lock);
+            clear_account_vid_marker(ctx);
             wr_client_logout_local(ctx->client);
             wra_mutex_unlock(&ctx->client_lock);
         }
