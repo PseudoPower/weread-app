@@ -1,13 +1,16 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <dirent.h>
+#include <dlfcn.h>
 #include <errno.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "ibr_pal/ibr_pal_posix.h"
@@ -1581,12 +1584,2990 @@ static void test_in_reader_merge_slice_reload_and_corrupt_prefetch_guard(void) {
     rm_rf(root_dir);
 }
 
+/* -------------------------------------------------------------------------
+ * Dual-Entry Loader Helper (Static Provider + Dynamic dlopen `libibr_weread`)
+ * ------------------------------------------------------------------------- */
+typedef void (*wra_set_http_fn)(const wra_http_backend_t *);
+typedef void (*wra_set_hooks_fn)(const wra_platform_hooks_t *);
+typedef void (*wra_get_stats_fn)(const void *, wra_provider_stats_t *);
+
+typedef struct {
+    bool                  is_dynamic;
+    ibr_plugin_t          plug;
+    const ibr_provider_t *prov;
+    wra_set_http_fn       set_http;
+    wra_set_hooks_fn      set_hooks;
+    wra_get_stats_fn      get_stats;
+} dual_entry_t;
+
+static bool dual_entry_open(dual_entry_t *de, bool use_dynamic) {
+    memset(de, 0, sizeof(*de));
+    de->is_dynamic = use_dynamic;
+    if (!use_dynamic) {
+        de->prov      = weread_provider_get();
+        de->set_http  = weread_provider_set_http_backend;
+        de->set_hooks = weread_provider_set_platform_hooks;
+        de->get_stats = weread_provider_get_stats;
+        return de->prov != NULL;
+    }
+#ifdef WRA_PLUGIN_MODULE_PATH
+    if (ibr_plugin_load(WRA_PLUGIN_MODULE_PATH, &de->plug) != IKB_OK
+        || de->plug.dl_handle == NULL || de->plug.provider == NULL) {
+        return false;
+    }
+    de->prov = de->plug.provider;
+    void *s_http  = dlsym(de->plug.dl_handle, "weread_provider_set_http_backend");
+    void *s_hooks = dlsym(de->plug.dl_handle, "weread_provider_set_platform_hooks");
+    void *s_stats = dlsym(de->plug.dl_handle, "weread_provider_get_stats");
+    if (s_http == NULL || s_hooks == NULL || s_stats == NULL) {
+        ibr_plugin_unload(&de->plug);
+        return false;
+    }
+    memcpy(&de->set_http,  &s_http,  sizeof(de->set_http));
+    memcpy(&de->set_hooks, &s_hooks, sizeof(de->set_hooks));
+    memcpy(&de->get_stats, &s_stats, sizeof(de->get_stats));
+    return true;
+#else
+    return false;
+#endif
+}
+
+static void dual_entry_close(dual_entry_t *de) {
+    if (de == NULL) {
+        return;
+    }
+    if (de->set_http != NULL) {
+        de->set_http(NULL);
+    }
+    if (de->set_hooks != NULL) {
+        de->set_hooks(NULL);
+    }
+    if (de->is_dynamic && de->plug.dl_handle != NULL) {
+        ibr_plugin_unload(&de->plug);
+    }
+    memset(de, 0, sizeof(*de));
+}
+
+static uint64_t monotonic_now_us(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0ull;
+    }
+    return (uint64_t)ts.tv_sec * 1000000ull + (uint64_t)ts.tv_nsec / 1000ull;
+}
+
+static bool extract_json_int_field(const char *json, const char *key, int32_t *out_val) {
+    if (json == NULL || key == NULL || out_val == NULL) {
+        return false;
+    }
+    char needle[64];
+    snprintf(needle, sizeof(needle), "\"%s\":", key);
+    const char *p = strstr(json, needle);
+    if (p == NULL) {
+        return false;
+    }
+    p += strlen(needle);
+    while (*p == ' ' || *p == '\t') p++;
+    char *endp = NULL;
+    long v = strtol(p, &endp, 10);
+    if (endp == p) {
+        return false;
+    }
+    *out_val = (int32_t)v;
+    return true;
+}
+
+static void drain_manual_io_and_poll(ibr_pal_posix_t *pal_p, ibr_shell_t *shell, int max_steps) {
+    for (int i = 0; i < max_steps; i++) {
+        bool stepped = ibr_pal_posix_step_io(pal_p);
+        (void)ibr_shell_poll_providers(shell);
+        if (!stepped && ibr_pal_posix_pending_io_count(pal_p) == 0u) {
+            break;
+        }
+    }
+}
+
+/* =========================================================================
+ * Test 5 (Plan B P0): Unified Online QR Login Poll, Cancellation,
+ *                     Multi-Batch Shelf Sync & Cover Warm (Static + Dynamic)
+ * ========================================================================= */
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t  cv;
+    bool            cancelled;
+    bool            pause_poll;
+    bool            poll_entered;
+    bool            release_poll;
+    bool            kick_on_shelf;
+    int             poll_step;
+    int             poll_calls;
+    int             qr_start_calls;
+    int             login_calls;
+    int             shelf_ids_calls;
+    int             syncbook_calls;
+    int             shelf_round; /* 0: B01..B24, 1: B01..B20+B25..B28, 2: fail batch 2, 3: B01..B20+B25..B28 */
+    byte_vec_t      qr_png;
+    char           *qr_b64;
+    byte_vec_t      cover_png;
+} p0_mock_state_t;
+
+static p0_mock_state_t *g_p0_state = NULL;
+
+static void *p0_http_create(void) {
+    if (g_p0_state != NULL) {
+        pthread_mutex_lock(&g_p0_state->mu);
+        g_p0_state->cancelled = false;
+        pthread_mutex_unlock(&g_p0_state->mu);
+    }
+    return g_p0_state;
+}
+
+static void p0_http_destroy(void *raw) {
+    (void)raw;
+}
+
+static void p0_http_set_cancelled(void *raw, bool cancelled) {
+    p0_mock_state_t *st = (p0_mock_state_t *)raw;
+    if (st == NULL) return;
+    pthread_mutex_lock(&st->mu);
+    st->cancelled = cancelled;
+    if (cancelled) {
+        pthread_cond_broadcast(&st->cv);
+    }
+    pthread_mutex_unlock(&st->mu);
+}
+
+static wr_err_t p0_http_request(void *raw,
+                                const wr_http_req_t *req,
+                                wr_http_on_header_cb on_header,
+                                wr_http_on_body_cb on_body,
+                                void *cb_ctx,
+                                wr_http_resp_t *resp) {
+    (void)on_header;
+    p0_mock_state_t *st = (p0_mock_state_t *)raw;
+    if (st == NULL || req == NULL || req->url == NULL || resp == NULL) {
+        return WR_ERR_HTTP;
+    }
+    resp->status_code = 200;
+
+    pthread_mutex_lock(&st->mu);
+    if (st->cancelled) {
+        pthread_mutex_unlock(&st->mu);
+        return WR_ERR_ABORTED;
+    }
+
+    if (strstr(req->url, "/wxticket") != NULL) {
+        pthread_mutex_unlock(&st->mu);
+        const char *b = "{\"timeStamp\":\"1735600000\",\"signature\":\"sig_p0\"}";
+        (void)on_body((const uint8_t *)b, strlen(b), cb_ctx);
+        return WR_OK;
+    }
+
+    if (strstr(req->url, "open.weixin.qq.com/connect/sdk/qrconnect") != NULL) {
+        st->qr_start_calls++;
+        int qid = st->qr_start_calls;
+        const char *b64 = st->qr_b64;
+        pthread_mutex_unlock(&st->mu);
+
+        byte_vec_t body;
+        memset(&body, 0, sizeof(body));
+        char hdr[160];
+        snprintf(hdr, sizeof(hdr),
+                 "{\"errcode\":0,\"uuid\":\"uuid_p0_%d\",\"qrcode\":{\"qrcodebase64\":\"", qid);
+        bv_append(&body, hdr, strlen(hdr));
+        bv_append(&body, b64, strlen(b64));
+        const char *tail = "\"}}";
+        bv_append(&body, tail, strlen(tail));
+        (void)on_body(body.data, body.len, cb_ctx);
+        free(body.data);
+        return WR_OK;
+    }
+
+    if (strstr(req->url, "long.open.weixin.qq.com/connect/l/qrconnect") != NULL) {
+        st->poll_calls++;
+        if (st->pause_poll) {
+            st->poll_entered = true;
+            pthread_cond_broadcast(&st->cv);
+            while (!st->release_poll && !st->cancelled) {
+                pthread_cond_wait(&st->cv, &st->mu);
+            }
+            if (st->cancelled) {
+                pthread_mutex_unlock(&st->mu);
+                return WR_ERR_ABORTED;
+            }
+        }
+        int step = st->poll_step++;
+        pthread_mutex_unlock(&st->mu);
+
+        const char *resp_json = "{\"wx_errcode\":408}";
+        if (step == 0) {
+            resp_json = "{\"wx_errcode\":408}";
+        } else if (step == 1) {
+            resp_json = "{\"wx_errcode\":404}";
+        } else {
+            resp_json = "{\"wx_errcode\":405,\"wx_code\":\"wx_code_ok_88001\"}";
+        }
+        (void)on_body((const uint8_t *)resp_json, strlen(resp_json), cb_ctx);
+        return WR_OK;
+    }
+
+    if (strstr(req->url, "/login") != NULL) {
+        st->login_calls++;
+        pthread_mutex_unlock(&st->mu);
+        const char *b = "{\"vid\":\"88001\",\"accessToken\":\"tok_p0_1\","
+                        "\"refreshToken\":\"ref_p0_1\",\"name\":\"P0User\"}";
+        (void)on_body((const uint8_t *)b, strlen(b), cb_ctx);
+        return WR_OK;
+    }
+
+    if (strstr(req->url, "/shelf/sync?") != NULL) {
+        st->shelf_ids_calls++;
+        int round = st->shelf_round;
+        bool kick = st->kick_on_shelf;
+        pthread_mutex_unlock(&st->mu);
+
+        if (kick) {
+            const char *kb = "{\"errcode\":-2013,\"errmsg\":\"kicked\"}";
+            (void)on_body((const uint8_t *)kb, strlen(kb), cb_ctx);
+            return WR_OK;
+        }
+
+        byte_vec_t body;
+        memset(&body, 0, sizeof(body));
+        const char *pre = "{\"synckey\":100,\"bookCount\":24,\"bookIds\":[";
+        bv_append(&body, pre, strlen(pre));
+        /* Emit B01..B20 plus one duplicate B02 to test deduplication */
+        for (int i = 1; i <= 20; i++) {
+            char tok[32];
+            snprintf(tok, sizeof(tok), "%s\"B%02d\"", (i > 1) ? "," : "", i);
+            bv_append(&body, tok, strlen(tok));
+        }
+        bv_append(&body, ",\"B02\"", 6u);
+        /* Batch 2: B21..B24 on round 0; B25..B28 on rounds 1/2/3 */
+        int b2_start = (round == 0) ? 21 : 25;
+        for (int i = 0; i < 4; i++) {
+            char tok[32];
+            snprintf(tok, sizeof(tok), ",\"B%02d\"", b2_start + i);
+            bv_append(&body, tok, strlen(tok));
+        }
+        bv_append(&body, "]}", 2u);
+        (void)on_body(body.data, body.len, cb_ctx);
+        free(body.data);
+        return WR_OK;
+    }
+
+    if (strstr(req->url, "/shelf/syncbook") != NULL) {
+        st->syncbook_calls++;
+        int round = st->shelf_round;
+        pthread_mutex_unlock(&st->mu);
+
+        const char *rbody = (req->body != NULL) ? (const char *)req->body : "";
+        bool is_batch2 = (strstr(rbody, "\"B21\"") != NULL || strstr(rbody, "\"B25\"") != NULL);
+        if (is_batch2 && round == 2) {
+            resp->status_code = 503;
+            return WR_ERR_HTTP;
+        }
+
+        byte_vec_t body;
+        memset(&body, 0, sizeof(body));
+        bv_append(&body, "{\"books\":[", 10u);
+        int start_id = is_batch2 ? ((round == 0) ? 21 : 25) : 1;
+        int end_id   = is_batch2 ? (start_id + 3) : 20;
+        for (int id = start_id; id <= end_id; id++) {
+            char item[384];
+            const char *cov = "https://static.reader.qq.com/p0_cover_ok.png";
+            if (id == 2) {
+                cov = "https://static.reader.qq.com/p0_cover_fail.png";
+            } else if (id > 3) {
+                cov = "";
+            }
+            snprintf(item, sizeof(item),
+                     "%s{\"bookId\":\"B%02d\",\"title\":\"在线书%02d\",\"author\":\"作者%02d\","
+                     "\"format\":\"epub\",\"version\":1,\"chapterSize\":2,"
+                     "\"readUpdateTime\":%d,\"cover\":\"%s\"}",
+                     (id > start_id) ? "," : "",
+                     id, id, id, 1735600000 + (30 - id), cov);
+            bv_append(&body, item, strlen(item));
+        }
+        bv_append(&body, "],\"bookProgress\":[]}", 20u);
+        (void)on_body(body.data, body.len, cb_ctx);
+        free(body.data);
+        return WR_OK;
+    }
+
+    if (strstr(req->url, "p0_cover_ok.png") != NULL) {
+        const uint8_t *d = st->cover_png.data;
+        size_t l = st->cover_png.len;
+        pthread_mutex_unlock(&st->mu);
+        (void)on_body(d, l, cb_ctx);
+        return WR_OK;
+    }
+
+    if (strstr(req->url, "p0_cover_fail.png") != NULL) {
+        pthread_mutex_unlock(&st->mu);
+        resp->status_code = 500;
+        return WR_OK;
+    }
+
+    if (strstr(req->url, "/book/chapterInfos") != NULL) {
+        pthread_mutex_unlock(&st->mu);
+        const char *b = "{\"data\":[{\"bookId\":\"B02\",\"synckey\":1,\"updated\":["
+                        "{\"chapterUid\":101,\"chapterIdx\":1,\"level\":1,\"title\":\"第一章\"}]}]}";
+        (void)on_body((const uint8_t *)b, strlen(b), cb_ctx);
+        return WR_OK;
+    }
+
+    if (strstr(req->url, "/book/getProgress") != NULL) {
+        pthread_mutex_unlock(&st->mu);
+        const char *b = "{\"book\":null}";
+        (void)on_body((const uint8_t *)b, strlen(b), cb_ctx);
+        return WR_OK;
+    }
+
+    pthread_mutex_unlock(&st->mu);
+    resp->status_code = 404;
+    return WR_OK;
+}
+
+static const wra_http_backend_t k_p0_mock_http = {
+    p0_http_create,
+    p0_http_request,
+    p0_http_set_cancelled,
+    p0_http_destroy
+};
+
+static bool list_contains_title(const ibr_provider_t *prov, void *pctx, const char *substr) {
+    ibr_view_desc_t vd;
+    if (prov->describe_view(pctx, &vd) != IKB_OK || vd.kind != IBR_VIEW_LIST
+        || vd.list.get_item == NULL) {
+        return false;
+    }
+    for (uint32_t i = 0u; i < vd.list.item_count; i++) {
+        ibr_list_item_t it;
+        if (vd.list.get_item(pctx, i, &it) && it.title != NULL
+            && strstr(it.title, substr) != NULL) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void run_p0_suite_for_entry(bool use_dynamic, uint32_t *out_book_count,
+                                   uint64_t *out_titles_hash) {
+    *out_book_count  = 0u;
+    *out_titles_hash = 0ull;
+
+    p0_mock_state_t st;
+    memset(&st, 0, sizeof(st));
+    pthread_mutex_init(&st.mu, NULL);
+    pthread_cond_init(&st.cv, NULL);
+    build_valid_gray_png(&st.qr_png, 0x09u);
+    build_valid_gray_png(&st.cover_png, 0x11u);
+    st.qr_b64 = (char *)malloc(st.qr_png.len * 2u + 16u);
+    CHECK(st.qr_b64 != NULL);
+    b64_encode_small(st.qr_png.data, st.qr_png.len, st.qr_b64);
+    g_p0_state = &st;
+
+    char root_dir[512], cache_dir[560];
+    make_temp_dir(use_dynamic ? "p0_dyn" : "p0_stat", root_dir, sizeof(root_dir));
+    snprintf(cache_dir, sizeof(cache_dir), "%s/cache", root_dir);
+    CHECK(mkdir(cache_dir, 0755) == 0);
+
+    ibr_pal_posix_cfg_t pcfg;
+    ibr_pal_posix_cfg_default(&pcfg, IBR_PROFILE_S31);
+    pcfg.network_online = true;
+    pcfg.manual_io_mode = true;
+    ibr_pal_posix_t *pal_p = NULL;
+    ibr_pal_t pal;
+    CHECK(ibr_pal_posix_init(&pal_p, &pcfg, &pal) == IKB_OK);
+
+    ibr_shell_cfg_t scfg;
+    ibr_shell_cfg_default(&scfg);
+    scfg.pal       = &pal;
+    scfg.cache_dir = cache_dir;
+    ibr_shell_t *shell = NULL;
+    CHECK(ibr_shell_create(&shell, &scfg) == IKB_OK);
+
+    dual_entry_t de;
+    CHECK(dual_entry_open(&de, use_dynamic));
+    de.set_http(&k_p0_mock_http);
+
+    void *pctx = NULL;
+    CHECK(ibr_shell_add_provider(shell, de.prov, &pctx) == IKB_OK && pctx != NULL);
+    CHECK(ibr_shell_present_if_needed(shell) == IKB_OK);
+    CHECK(ibr_shell_active_view_kind(shell) == IBR_VIEW_MODAL);
+
+    /* 1. Start online QR login -> QR ready -> WAITING -> SCANNED -> CONFIRMED -> Login -> 2-batch Shelf */
+    CHECK(de.prov->on_action(pctx, WRA_ACT_LOGIN_START) == IKB_OK);
+    CHECK(ibr_pal_posix_pending_io_count(pal_p) == 1u);
+
+    /* Step QR_START -> decodes QR bitmap & chains 1 QR_POLL */
+    CHECK(ibr_pal_posix_step_io(pal_p));
+    CHECK(ibr_shell_poll_providers(shell) == IKB_OK);
+    ibr_view_desc_t vd;
+    CHECK(de.prov->describe_view(pctx, &vd) == IKB_OK && vd.kind == IBR_VIEW_MODAL);
+    CHECK(vd.modal.center_image != NULL && vd.modal.center_image->pixels != NULL);
+    CHECK(ibr_pal_posix_pending_io_count(pal_p) == 1u);
+
+    /* Step QR_POLL #1 (WR_QR_WAITING) -> chains next poll, stays on MODAL */
+    CHECK(ibr_pal_posix_step_io(pal_p));
+    CHECK(ibr_shell_poll_providers(shell) == IKB_OK);
+    CHECK(ibr_shell_active_view_kind(shell) == IBR_VIEW_MODAL);
+    CHECK(ibr_pal_posix_pending_io_count(pal_p) == 1u);
+
+    /* Step QR_POLL #2 (WR_QR_SCANNED) -> updates modal status, chains next poll */
+    CHECK(ibr_pal_posix_step_io(pal_p));
+    CHECK(ibr_shell_poll_providers(shell) == IKB_OK);
+    CHECK(de.prov->describe_view(pctx, &vd) == IKB_OK && vd.kind == IBR_VIEW_MODAL);
+    CHECK(vd.modal.body != NULL && strstr(vd.modal.body, "已扫码") != NULL);
+    CHECK(ibr_pal_posix_pending_io_count(pal_p) == 1u);
+
+    /* Step QR_POLL #3 (WR_QR_CONFIRMED -> /login -> chains SHELF_SYNC) */
+    CHECK(ibr_pal_posix_step_io(pal_p));
+    CHECK(ibr_shell_poll_providers(shell) == IKB_OK);
+    CHECK(ibr_shell_active_view_kind(shell) == IBR_VIEW_LIST);
+    CHECK(ibr_pal_posix_pending_io_count(pal_p) == 1u);
+
+    /* Step SHELF_SYNC (ids + 2 batches of 20+4 + cover warm with B02 failing cover) */
+    CHECK(ibr_pal_posix_step_io(pal_p));
+    CHECK(ibr_shell_poll_providers(shell) == IKB_OK);
+    CHECK(st.syncbook_calls == 2);
+    CHECK(de.prov->describe_view(pctx, &vd) == IKB_OK && vd.kind == IBR_VIEW_LIST);
+    CHECK(vd.list.item_count == 24u);
+    CHECK(list_contains_title(de.prov, pctx, "在线书01"));
+    CHECK(list_contains_title(de.prov, pctx, "在线书02"));
+    CHECK(list_contains_title(de.prov, pctx, "在线书24"));
+
+    /* Compute title hash for static vs dynamic parity + check B01 cover decoded & B02 selectable! */
+    uint64_t thash = 1469598103934665603ULL;
+    bool b01_has_cover = false;
+    for (uint32_t i = 0u; i < vd.list.item_count; i++) {
+        ibr_list_item_t it;
+        CHECK(vd.list.get_item(pctx, i, &it) && it.title != NULL);
+        thash = fnv1a_bytes((const uint8_t *)it.title, strlen(it.title)) ^ (thash * 1099511628211ULL);
+        if (strstr(it.title, "在线书01") != NULL) {
+            b01_has_cover = (it.cover != NULL && it.cover->pixels != NULL && it.cover->width > 0u);
+        }
+    }
+    CHECK(b01_has_cover);
+    *out_book_count  = vd.list.item_count;
+    *out_titles_hash = thash;
+
+    /* Select B02 (whose cover download returned 500) -> MUST still be selectable! */
+    CHECK(shell_select_list_item_matching(shell, de.prov, pctx, "在线书02"));
+    CHECK(ibr_shell_active_view_kind(shell) == IBR_VIEW_READER);
+    ibr_event_t ev_back = { IBR_EVT_KEY, IBR_KEY_BACK, 0, 0 };
+    CHECK(ibr_shell_handle_event(shell, &ev_back, NULL) == IKB_OK);
+    drain_manual_io_and_poll(pal_p, shell, 8);
+    CHECK(ibr_shell_active_view_kind(shell) == IBR_VIEW_LIST);
+
+    /* 2. Refresh Round 1: batch 2 changes from B21..B24 -> B25..B28 */
+    st.shelf_round = 1;
+    CHECK(de.prov->on_action(pctx, WRA_ACT_REFRESH) == IKB_OK);
+    drain_manual_io_and_poll(pal_p, shell, 8);
+    CHECK(de.prov->describe_view(pctx, &vd) == IKB_OK && vd.list.item_count == 24u);
+    CHECK(!list_contains_title(de.prov, pctx, "在线书21"));
+    CHECK(list_contains_title(de.prov, pctx, "在线书25"));
+    CHECK(list_contains_title(de.prov, pctx, "在线书28"));
+
+    /* 3. Refresh Round 2: batch 2 fails with HTTP 503 -> MUST preserve previous complete snapshot! */
+    st.shelf_round = 2;
+    CHECK(de.prov->on_action(pctx, WRA_ACT_REFRESH) == IKB_OK);
+    drain_manual_io_and_poll(pal_p, shell, 8);
+    CHECK(de.prov->describe_view(pctx, &vd) == IKB_OK && vd.list.item_count == 24u);
+    CHECK(list_contains_title(de.prov, pctx, "在线书01"));
+    CHECK(list_contains_title(de.prov, pctx, "在线书28"));
+
+    /* 4. Retry Round 3 succeeds */
+    st.shelf_round = 3;
+    CHECK(de.prov->on_action(pctx, WRA_ACT_REFRESH) == IKB_OK);
+    drain_manual_io_and_poll(pal_p, shell, 8);
+    CHECK(de.prov->describe_view(pctx, &vd) == IKB_OK && vd.list.item_count == 24u);
+    CHECK(list_contains_title(de.prov, pctx, "在线书28"));
+
+    /* 5. Restart completely OFFLINE -> saved 24-book shelf immediately visible! */
+    CHECK(ibr_shell_remove_provider(shell, de.prov) == IKB_OK);
+    ibr_pal_posix_set_online(pal_p, false);
+    pctx = NULL;
+    CHECK(ibr_shell_add_provider(shell, de.prov, &pctx) == IKB_OK);
+    CHECK(ibr_shell_present_if_needed(shell) == IKB_OK);
+    CHECK(ibr_shell_active_view_kind(shell) == IBR_VIEW_LIST);
+    CHECK(de.prov->describe_view(pctx, &vd) == IKB_OK && vd.list.item_count == 24u);
+    CHECK(list_contains_title(de.prov, pctx, "在线书01"));
+    CHECK(list_contains_title(de.prov, pctx, "在线书28"));
+
+    /* 6. Kicked session (-2013) during online refresh -> clears markers & returns to AUTH_MODAL */
+    ibr_pal_posix_set_online(pal_p, true);
+    st.kick_on_shelf = true;
+    CHECK(de.prov->on_action(pctx, WRA_ACT_REFRESH) == IKB_OK);
+    drain_manual_io_and_poll(pal_p, shell, 8);
+    CHECK(ibr_shell_active_view_kind(shell) == IBR_VIEW_MODAL);
+    st.kick_on_shelf = false;
+
+    /* 7. Mid-poll Cancel, Suspend, Logout, Unload + Single-Chain Guarantee (real threaded IO!) */
+    ibr_pal_posix_set_manual_io(pal_p, false);
+
+    /* 7A: Cancel mid-poll -> stale response cannot switch views or re-login; restart has 1 chain */
+    pthread_mutex_lock(&st.mu);
+    st.pause_poll   = true;
+    st.poll_entered = false;
+    st.release_poll = false;
+    st.poll_step    = 2; /* would confirm if not cancelled! */
+    st.login_calls  = 0;
+    pthread_mutex_unlock(&st.mu);
+
+    CHECK(de.prov->on_action(pctx, WRA_ACT_LOGIN_START) == IKB_OK);
+    pthread_mutex_lock(&st.mu);
+    while (!st.poll_entered) {
+        pthread_cond_wait(&st.cv, &st.mu);
+    }
+    pthread_mutex_unlock(&st.mu);
+
+    CHECK(de.prov->on_action(pctx, WRA_ACT_LOGIN_CANCEL) == IKB_OK);
+    CHECK(ibr_shell_poll_providers(shell) == IKB_OK);
+    CHECK(ibr_shell_active_view_kind(shell) == IBR_VIEW_MODAL);
+    CHECK(st.login_calls == 0);
+
+    /* Restart in manual_io_mode and verify strictly 1 poll chain */
+    ibr_pal_posix_set_manual_io(pal_p, true);
+    pthread_mutex_lock(&st.mu);
+    st.pause_poll = false;
+    st.poll_step  = 0;
+    st.poll_calls = 0;
+    pthread_mutex_unlock(&st.mu);
+
+    CHECK(de.prov->on_action(pctx, WRA_ACT_LOGIN_START) == IKB_OK);
+    CHECK(ibr_pal_posix_pending_io_count(pal_p) == 1u);
+    CHECK(ibr_pal_posix_step_io(pal_p)); /* QR_START */
+    CHECK(ibr_pal_posix_pending_io_count(pal_p) == 1u);
+    CHECK(ibr_pal_posix_step_io(pal_p)); /* QR_POLL #1 */
+    CHECK(st.poll_calls == 1);
+    CHECK(ibr_pal_posix_pending_io_count(pal_p) == 1u);
+
+    /* 7B: Suspend mid-poll -> stale queued poll MUST NOT run or login after resume! */
+    ibr_event_t ev_sus = { IBR_EVT_SUSPEND, IBR_KEY_NONE, 0, 0 };
+    ibr_event_t ev_res = { IBR_EVT_RESUME,  IBR_KEY_NONE, 0, 0 };
+    st.poll_step = 2; /* would confirm if stale job ran! */
+    CHECK(ibr_shell_handle_event(shell, &ev_sus, NULL) == IKB_OK);
+    CHECK(ibr_shell_handle_event(shell, &ev_res, NULL) == IKB_OK);
+    drain_manual_io_and_poll(pal_p, shell, 8);
+    CHECK(st.login_calls == 0);
+    CHECK(ibr_shell_active_view_kind(shell) == IBR_VIEW_MODAL);
+
+    /* 7C: Logout mid-poll -> stale queued poll MUST NOT login! */
+    st.poll_step = 2;
+    CHECK(de.prov->on_action(pctx, WRA_ACT_LOGIN_START) == IKB_OK);
+    CHECK(ibr_pal_posix_step_io(pal_p)); /* QR_START -> queues QR_POLL */
+    CHECK(de.prov->on_action(pctx, WRA_ACT_LOGOUT) == IKB_OK);
+    drain_manual_io_and_poll(pal_p, shell, 8);
+    CHECK(st.login_calls == 0);
+    CHECK(ibr_shell_active_view_kind(shell) == IBR_VIEW_MODAL);
+
+    /* 7D: Unload mid-poll (real thread paused inside poll!) -> clean cancel, 0 leaks, 0 callbacks */
+    ibr_pal_posix_set_manual_io(pal_p, false);
+    pthread_mutex_lock(&st.mu);
+    st.pause_poll   = true;
+    st.poll_entered = false;
+    st.release_poll = false;
+    st.poll_step    = 2;
+    pthread_mutex_unlock(&st.mu);
+
+    CHECK(de.prov->on_action(pctx, WRA_ACT_LOGIN_START) == IKB_OK);
+    pthread_mutex_lock(&st.mu);
+    while (!st.poll_entered) {
+        pthread_cond_wait(&st.cv, &st.mu);
+    }
+    pthread_mutex_unlock(&st.mu);
+
+    /* Suspend cancels the blocking 60s long-poll immediately before remove+dlclose! */
+    CHECK(ibr_shell_handle_event(shell, &ev_sus, NULL) == IKB_OK);
+    CHECK(ibr_shell_remove_provider(shell, de.prov) == IKB_OK);
+    dual_entry_close(&de);
+    pal.task.wait_idle(pal.task.ctx);
+    CHECK(ibr_shell_step(shell, 0, NULL) == IKB_OK);
+    CHECK(st.login_calls == 0);
+
+    ibr_shell_destroy(shell);
+    ibr_pal_mem_stats_t mst;
+    ibr_pal_posix_mem_stats(pal_p, &mst);
+    CHECK(mst.fast_live_bytes == 0u && mst.large_live_bytes == 0u);
+    CHECK(ibr_pal_posix_open_file_count(pal_p) == 0u);
+    ibr_pal_posix_destroy(pal_p);
+
+    g_p0_state = NULL;
+    free(st.qr_b64);
+    free(st.qr_png.data);
+    free(st.cover_png.data);
+    pthread_cond_destroy(&st.cv);
+    pthread_mutex_destroy(&st.mu);
+    rm_rf(root_dir);
+}
+
+static void test_p0_online_login_batched_shelf_and_cancellation(void) {
+    uint32_t cnt_stat = 0u, cnt_dyn = 0u;
+    uint64_t hash_stat = 0ull, hash_dyn = 0ull;
+
+    run_p0_suite_for_entry(false, &cnt_stat, &hash_stat);
+    if (g_tests_failed > 0) return;
+
+#ifdef WRA_PLUGIN_MODULE_PATH
+    run_p0_suite_for_entry(true, &cnt_dyn, &hash_dyn);
+    if (g_tests_failed == 0) {
+        CHECK(cnt_stat == 24u && cnt_dyn == 24u);
+        CHECK(hash_stat == hash_dyn);
+    }
+#endif
+}
+
+/* =========================================================================
+ * Test 6 (Plan B P1): Non-Blocking Slow-Network Page Turns & Cached Switch
+ *                     (Paused GET /book/getProgress & Paused Prefetch)
+ * ========================================================================= */
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t  cv;
+    bool            cancelled;
+    bool            pause_get;
+    bool            get_started;
+    bool            release_get;
+    bool            pause_dl;
+    bool            dl_started;
+    bool            release_dl;
+    int32_t         server_uid;
+    int32_t         server_offset;
+    int             post_count;
+} p1_slow_state_t;
+
+static p1_slow_state_t *g_p1_slow = NULL;
+
+static void *p1_slow_create(void) {
+    if (g_p1_slow != NULL) {
+        pthread_mutex_lock(&g_p1_slow->mu);
+        g_p1_slow->cancelled = false;
+        pthread_mutex_unlock(&g_p1_slow->mu);
+    }
+    return g_p1_slow;
+}
+static void  p1_slow_destroy(void *raw) { (void)raw; }
+
+static void p1_slow_set_cancelled(void *raw, bool cancelled) {
+    p1_slow_state_t *st = (p1_slow_state_t *)raw;
+    if (st == NULL) return;
+    pthread_mutex_lock(&st->mu);
+    st->cancelled = cancelled;
+    if (cancelled) pthread_cond_broadcast(&st->cv);
+    pthread_mutex_unlock(&st->mu);
+}
+
+static wr_err_t p1_slow_http_req(void *raw, const wr_http_req_t *req,
+                                 wr_http_on_header_cb on_hdr,
+                                 wr_http_on_body_cb on_body,
+                                 void *cb_ctx, wr_http_resp_t *resp) {
+    (void)on_hdr;
+    p1_slow_state_t *st = (p1_slow_state_t *)raw;
+    resp->status_code = 200;
+
+    pthread_mutex_lock(&st->mu);
+    if (st->cancelled) {
+        pthread_mutex_unlock(&st->mu);
+        return WR_ERR_ABORTED;
+    }
+
+    if (strstr(req->url, "/book/getProgress") != NULL) {
+        if (st->pause_get) {
+            st->pause_get   = false; /* pause only first GET */
+            st->get_started = true;
+            pthread_cond_broadcast(&st->cv);
+            while (!st->release_get && !st->cancelled) {
+                pthread_cond_wait(&st->cv, &st->mu);
+            }
+            if (st->cancelled) {
+                pthread_mutex_unlock(&st->mu);
+                return WR_ERR_ABORTED;
+            }
+        }
+        int32_t suid = st->server_uid;
+        int32_t soff = st->server_offset;
+        pthread_mutex_unlock(&st->mu);
+
+        char body[256];
+        snprintf(body, sizeof(body),
+                 "{\"book\":{\"bookId\":\"BOOK_A\",\"chapterUid\":%d,\"chapterIdx\":1,"
+                 "\"chapterOffset\":%d,\"progress\":10,\"updateTime\":1800000000}}",
+                 (int)suid, (int)soff);
+        (void)on_body((const uint8_t *)body, strlen(body), cb_ctx);
+        return WR_OK;
+    }
+
+    if (strstr(req->url, "/feature") != NULL) {
+        pthread_mutex_unlock(&st->mu);
+        const char *b = "{\"feature\":{\"guest_token\":\"tok_slow\"}}";
+        (void)on_body((const uint8_t *)b, strlen(b), cb_ctx);
+        return WR_OK;
+    }
+
+    if (strstr(req->url, "/book/read") != NULL) {
+        const char *rb = (req->body != NULL) ? (const char *)req->body : "";
+        int32_t uid = 101, off = 0;
+        (void)extract_json_int_field(rb, "chapterUid", &uid);
+        (void)extract_json_int_field(rb, "chapterOffset", &off);
+        st->server_uid    = uid;
+        st->server_offset = off;
+        st->post_count++;
+        pthread_mutex_unlock(&st->mu);
+        const char *b = "{\"succ\":1}";
+        (void)on_body((const uint8_t *)b, strlen(b), cb_ctx);
+        return WR_OK;
+    }
+
+    if (strstr(req->url, "/book/chapterdownload") != NULL) {
+        if (st->pause_dl) {
+            st->pause_dl   = false;
+            st->dl_started = true;
+            pthread_cond_broadcast(&st->cv);
+            while (!st->release_dl && !st->cancelled) {
+                pthread_cond_wait(&st->cv, &st->mu);
+            }
+            if (st->cancelled) {
+                pthread_mutex_unlock(&st->mu);
+                return WR_ERR_ABORTED;
+            }
+        }
+        pthread_mutex_unlock(&st->mu);
+        resp->status_code = 503;
+        return WR_ERR_HTTP;
+    }
+
+    pthread_mutex_unlock(&st->mu);
+    resp->status_code = 404;
+    return WR_OK;
+}
+
+static const wra_http_backend_t k_p1_slow_http = {
+    p1_slow_create,
+    p1_slow_http_req,
+    p1_slow_set_cancelled,
+    p1_slow_destroy
+};
+
+static void run_p1_slow_network_for_entry(bool use_dynamic) {
+    char root_dir[512], cache_dir[560];
+    make_temp_dir(use_dynamic ? "p1_slow_dyn" : "p1_slow_stat", root_dir, sizeof(root_dir));
+    snprintf(cache_dir, sizeof(cache_dir), "%s/cache", root_dir);
+    CHECK(mkdir(cache_dir, 0755) == 0);
+    CHECK(populate_offline_weread_fixture(cache_dir));
+
+    /* Unpack BookA uid=102 so 101 & 102 are cached; remove 103 so prefetch hits HTTP! */
+    wr_hal_t ihal;
+    wr_client_t *ic = open_inspector_client(cache_dir, &ihal);
+    CHECK(ic != NULL);
+    wr_book_t book_a;
+    memset(&book_a, 0, sizeof(book_a));
+    snprintf(book_a.book_id, sizeof(book_a.book_id), "%s", "BOOK_A");
+    book_a.version = 1;
+    book_a.format  = WR_FORMAT_EPUB;
+    CHECK(wr_raw_chapter_unpack_to_ikc(ic, &book_a, 102) == WR_OK);
+
+    /* Establish verified cloud baseline at (101, 0) so sync pushes cleanly */
+    wr_progress_t base_p;
+    memset(&base_p, 0, sizeof(base_p));
+    base_p.present        = true;
+    base_p.chapter_uid    = 101;
+    base_p.chapter_idx    = 1;
+    base_p.chapter_offset = 0;
+    base_p.percent        = 10;
+    base_p.updated        = 1800000000LL;
+    CHECK(wr_sync_adopt_cloud(ic, "BOOK_A", 1, NULL, &base_p, NULL) == WR_OK);
+
+    p1_slow_state_t st;
+    memset(&st, 0, sizeof(st));
+    pthread_mutex_init(&st.mu, NULL);
+    pthread_cond_init(&st.cv, NULL);
+    st.server_uid    = 101;
+    st.server_offset = 0;
+    g_p1_slow = &st;
+
+    ibr_pal_posix_cfg_t pcfg;
+    ibr_pal_posix_cfg_default(&pcfg, IBR_PROFILE_S31);
+    pcfg.network_online = true;
+    pcfg.manual_io_mode = false; /* Real background IO pthread! */
+    ibr_pal_posix_t *pal_p = NULL;
+    ibr_pal_t pal;
+    CHECK(ibr_pal_posix_init(&pal_p, &pcfg, &pal) == IKB_OK);
+
+    ibr_shell_cfg_t scfg;
+    ibr_shell_cfg_default(&scfg);
+    scfg.pal              = &pal;
+    scfg.cache_dir        = cache_dir;
+    scfg.enable_prerender = false;
+    ibr_shell_t *shell = NULL;
+    CHECK(ibr_shell_create(&shell, &scfg) == IKB_OK);
+
+    dual_entry_t de;
+    CHECK(dual_entry_open(&de, use_dynamic));
+    de.set_http(&k_p1_slow_http);
+
+    void *pctx = NULL;
+    CHECK(ibr_shell_add_provider(shell, de.prov, &pctx) == IKB_OK);
+    CHECK(ibr_shell_present_if_needed(shell) == IKB_OK);
+
+    CHECK(shell_select_list_item_matching(shell, de.prov, pctx, "甲书"));
+    pal.task.wait_idle(pal.task.ctx);
+    CHECK(ibr_shell_poll_providers(shell) == IKB_OK);
+
+    /* Measure idle cached page turn latency (page 0 -> page 1) */
+    ibr_event_t ev_next = { IBR_EVT_KEY, IBR_KEY_NEXT, 0, 0 };
+    uint64_t t0 = monotonic_now_us();
+    CHECK(ibr_shell_handle_event(shell, &ev_next, NULL) == IKB_OK);
+    uint64_t idle_us = monotonic_now_us() - t0;
+
+    /* Part A: Pause background GET /book/getProgress on ibr_io, then turn 2 pages! */
+    pthread_mutex_lock(&st.mu);
+    st.pause_get   = true;
+    st.get_started = false;
+    st.release_get = false;
+    pthread_mutex_unlock(&st.mu);
+
+    CHECK(de.prov->on_action(pctx, WRA_ACT_SYNC_CLOUD) == IKB_OK);
+
+    pthread_mutex_lock(&st.mu);
+    while (!st.get_started) {
+        pthread_cond_wait(&st.cv, &st.mu);
+    }
+    pthread_mutex_unlock(&st.mu);
+
+    uint32_t pres_before = 0u;
+    CHECK(ibr_pal_posix_get_last_frame(pal_p, NULL, NULL, &pres_before));
+
+    /* Turn 2 pages WHILE GET /book/getProgress is still blocked on condvar! */
+    uint64_t td0 = monotonic_now_us();
+    CHECK(ibr_shell_handle_event(shell, &ev_next, NULL) == IKB_OK);
+    CHECK(ibr_shell_handle_event(shell, &ev_next, NULL) == IKB_OK);
+    uint64_t delayed_us = monotonic_now_us() - td0;
+
+    uint32_t pres_after = 0u;
+    CHECK(ibr_pal_posix_get_last_frame(pal_p, NULL, NULL, &pres_after));
+    CHECK(pres_after >= pres_before + 2u);
+
+    const rd_session_t *sess = ibr_shell_reader_session(shell);
+    CHECK(sess != NULL && sess->cur_page == 3u);
+    rd_position_t latest_pos;
+    CHECK(rd_session_get_position(sess, &latest_pos) == IKB_OK);
+    CHECK(latest_pos.chapter_uid == 101u && latest_pos.text_offset > 0u);
+
+    /* Confirm local .wrp & .wrq updated BEFORE releasing paused GET! */
+    wr_position_t wrp_mid;
+    CHECK(wr_sync_load_position(ic, "BOOK_A", 1, &wrp_mid) == WR_OK);
+    CHECK(wrp_mid.offset == latest_pos.text_offset);
+
+    pthread_mutex_lock(&st.mu);
+    CHECK(!st.release_get); /* Strict event-order proof: turns finished BEFORE GET released! */
+    st.release_get = true;
+    pthread_cond_broadcast(&st.cv);
+    pthread_mutex_unlock(&st.mu);
+
+    pal.task.wait_idle(pal.task.ctx);
+    CHECK(ibr_shell_poll_providers(shell) == IKB_OK);
+
+    /* After old sync completes, latest local position MUST remain recoverable & pending! */
+    wr_position_t wrp_after;
+    wr_sync_record_t wrq_after;
+    CHECK(wr_sync_load_position(ic, "BOOK_A", 1, &wrp_after) == WR_OK);
+    CHECK(wr_sync_load_record(ic, "BOOK_A", 1, &wrq_after) == WR_OK);
+    CHECK(wrp_after.offset == latest_pos.text_offset);
+    CHECK(wrq_after.local.offset == latest_pos.text_offset);
+    CHECK(wrq_after.pending && !wrq_after.blocked);
+
+    printf("    [P1-Timing %s] idle_turn=%.2f ms, 2_turns_during_blocked_GET=%.2f ms\n",
+           use_dynamic ? "dynamic" : "static",
+           (double)idle_us / 1000.0, (double)delayed_us / 1000.0);
+
+    /* Part B: Pause background prefetch download for uncached 103, switch to cached 101! */
+    char ikc_103[640], wrz_103[640];
+    CHECK(wr_ikc_chapter_path(ic, &book_a, 103, ikc_103, sizeof(ikc_103)) == WR_OK);
+    CHECK(wr_raw_chapter_path(ic, &book_a, 103, wrz_103, sizeof(wrz_103)) == WR_OK);
+    (void)unlink(ikc_103);
+    (void)unlink(wrz_103);
+
+    /* Jump to chapter 102 via TOC, turn to last page -> triggers WRA_JOB_PREFETCH(103) */
+    CHECK(de.prov->on_action(pctx, WRA_ACT_TOC) == IKB_OK);
+    CHECK(ibr_shell_present_if_needed(shell) == IKB_OK);
+    CHECK(shell_select_list_item_matching(shell, de.prov, pctx, "第二章"));
+    sess = ibr_shell_reader_session(shell);
+    CHECK(sess != NULL && !sess->cur.missing && sess->cur.chapter_uid == 102u);
+
+    pthread_mutex_lock(&st.mu);
+    st.pause_dl   = true;
+    st.dl_started = false;
+    st.release_dl = false;
+    pthread_mutex_unlock(&st.mu);
+
+    uint32_t p102_cnt = sess->cur.layout.page_count;
+    for (uint32_t p = 1u; p < p102_cnt; p++) {
+        CHECK(ibr_shell_handle_event(shell, &ev_next, NULL) == IKB_OK);
+    }
+
+    pthread_mutex_lock(&st.mu);
+    while (!st.dl_started) {
+        pthread_cond_wait(&st.cv, &st.mu);
+    }
+    pthread_mutex_unlock(&st.mu);
+
+    /* WHILE prefetch(103) is blocked on HTTP, open TOC and switch to cached chapter 101! */
+    CHECK(ibr_pal_posix_get_last_frame(pal_p, NULL, NULL, &pres_before));
+    CHECK(de.prov->on_action(pctx, WRA_ACT_TOC) == IKB_OK);
+    CHECK(ibr_shell_present_if_needed(shell) == IKB_OK);
+    CHECK(shell_select_list_item_matching(shell, de.prov, pctx, "第一章"));
+    sess = ibr_shell_reader_session(shell);
+    CHECK(sess != NULL && !sess->cur.missing && sess->cur.chapter_uid == 101u);
+    CHECK(ibr_pal_posix_get_last_frame(pal_p, NULL, NULL, &pres_after));
+    CHECK(pres_after > pres_before);
+
+    pthread_mutex_lock(&st.mu);
+    CHECK(!st.release_dl); /* Switched to cached chapter 101 BEFORE prefetch HTTP released! */
+    st.release_dl = true;
+    pthread_cond_broadcast(&st.cv);
+    pthread_mutex_unlock(&st.mu);
+
+    pal.task.wait_idle(pal.task.ctx);
+    CHECK(ibr_shell_remove_provider(shell, de.prov) == IKB_OK);
+    dual_entry_close(&de);
+    ibr_shell_destroy(shell);
+    wr_client_destroy(ic);
+
+    ibr_pal_mem_stats_t mst;
+    ibr_pal_posix_mem_stats(pal_p, &mst);
+    CHECK(mst.fast_live_bytes == 0u && mst.large_live_bytes == 0u);
+    CHECK(ibr_pal_posix_open_file_count(pal_p) == 0u);
+    ibr_pal_posix_destroy(pal_p);
+
+    g_p1_slow = NULL;
+    pthread_cond_destroy(&st.cv);
+    pthread_mutex_destroy(&st.mu);
+    rm_rf(root_dir);
+}
+
+static void test_p1_nonblocking_slow_network_page_turns(void) {
+    run_p1_slow_network_for_entry(false);
+    if (g_tests_failed > 0) return;
+#ifdef WRA_PLUGIN_MODULE_PATH
+    run_p1_slow_network_for_entry(true);
+#endif
+}
+
+/* =========================================================================
+ * Test 7 (Plan B P1): Verified Cloud Resume Baseline (600 -> 610) &
+ *                     Conflict Resolution Modal (650: Use Cloud / Keep Local)
+ * ========================================================================= */
+typedef struct {
+    pthread_mutex_t mu;
+    bool            cancelled;
+    bool            fail_network;
+    bool            present;
+    int32_t         chapter_uid;
+    int32_t         chapter_idx;
+    int32_t         chapter_offset;
+    int32_t         percent;
+    int64_t         updated;
+    int             get_count;
+    int             post_count;
+    int32_t         last_post_offset;
+} p1_sync_mock_t;
+
+static p1_sync_mock_t *g_p1_sync = NULL;
+
+static void *p1_sync_create(void) {
+    if (g_p1_sync != NULL) {
+        pthread_mutex_lock(&g_p1_sync->mu);
+        g_p1_sync->cancelled = false;
+        pthread_mutex_unlock(&g_p1_sync->mu);
+    }
+    return g_p1_sync;
+}
+static void  p1_sync_destroy(void *raw) { (void)raw; }
+
+static void p1_sync_set_cancelled(void *raw, bool cancelled) {
+    p1_sync_mock_t *st = (p1_sync_mock_t *)raw;
+    if (st == NULL) return;
+    pthread_mutex_lock(&st->mu);
+    st->cancelled = cancelled;
+    pthread_mutex_unlock(&st->mu);
+}
+
+static wr_err_t p1_sync_http_req(void *raw, const wr_http_req_t *req,
+                                 wr_http_on_header_cb on_hdr,
+                                 wr_http_on_body_cb on_body,
+                                 void *cb_ctx, wr_http_resp_t *resp) {
+    (void)on_hdr;
+    p1_sync_mock_t *st = (p1_sync_mock_t *)raw;
+    resp->status_code = 200;
+
+    pthread_mutex_lock(&st->mu);
+    if (st->cancelled) {
+        pthread_mutex_unlock(&st->mu);
+        return WR_ERR_ABORTED;
+    }
+    if (st->fail_network) {
+        pthread_mutex_unlock(&st->mu);
+        resp->status_code = 503;
+        return WR_ERR_HTTP;
+    }
+
+    if (strstr(req->url, "/book/getProgress") != NULL) {
+        st->get_count++;
+        bool pres     = st->present;
+        int32_t uid   = st->chapter_uid;
+        int32_t cidx  = st->chapter_idx;
+        int32_t off   = st->chapter_offset;
+        int32_t pct   = st->percent;
+        int64_t upd   = st->updated;
+        pthread_mutex_unlock(&st->mu);
+
+        char body[320];
+        if (!pres) {
+            snprintf(body, sizeof(body), "{\"book\":null}");
+        } else {
+            snprintf(body, sizeof(body),
+                     "{\"book\":{\"bookId\":\"BOOK_A\",\"chapterUid\":%d,"
+                     "\"chapterIdx\":%d,\"chapterOffset\":%d,\"progress\":%d,"
+                     "\"updateTime\":%lld}}",
+                     (int)uid, (int)cidx, (int)off, (int)pct, (long long)upd);
+        }
+        (void)on_body((const uint8_t *)body, strlen(body), cb_ctx);
+        return WR_OK;
+    }
+
+    if (strstr(req->url, "/feature") != NULL) {
+        pthread_mutex_unlock(&st->mu);
+        const char *b = "{\"feature\":{\"guest_token\":\"tok_sync\"}}";
+        (void)on_body((const uint8_t *)b, strlen(b), cb_ctx);
+        return WR_OK;
+    }
+
+    if (strstr(req->url, "/book/read") != NULL) {
+        const char *rb = (req->body != NULL) ? (const char *)req->body : "";
+        int32_t uid = 101, cidx = 1, off = 0, pct = 20;
+        (void)extract_json_int_field(rb, "chapterUid", &uid);
+        (void)extract_json_int_field(rb, "chapterIdx", &cidx);
+        (void)extract_json_int_field(rb, "chapterOffset", &off);
+        (void)extract_json_int_field(rb, "progress", &pct);
+        st->present          = true;
+        st->chapter_uid      = uid;
+        st->chapter_idx      = cidx;
+        st->chapter_offset   = off;
+        st->percent          = pct;
+        st->updated         += 10LL;
+        st->post_count++;
+        st->last_post_offset = off;
+        pthread_mutex_unlock(&st->mu);
+        const char *b = "{\"succ\":1}";
+        (void)on_body((const uint8_t *)b, strlen(b), cb_ctx);
+        return WR_OK;
+    }
+
+    pthread_mutex_unlock(&st->mu);
+    resp->status_code = 404;
+    return WR_OK;
+}
+
+static const wra_http_backend_t k_p1_sync_http = {
+    p1_sync_create,
+    p1_sync_http_req,
+    p1_sync_set_cancelled,
+    p1_sync_destroy
+};
+
+/* Helper: Write a clean TEXT_VERBATIM .ikc for BookA uid=101 whose text length
+ * guarantees >= 4 pages and exact UTF-16 offset 600 -> next page == 610! */
+static bool ensure_parent_dir_test(const char *path) {
+    char tmp[640];
+    snprintf(tmp, sizeof(tmp), "%s", path);
+    char *slash = strrchr(tmp, '/');
+    if (slash != NULL && slash != tmp) {
+        *slash = '\0';
+        return wr_store_ensure_dir(tmp) == WR_OK;
+    }
+    return true;
+}
+
+static bool write_plain_ikc_for_chapter(wr_client_t *ic, const wr_book_t *book,
+                                        int32_t uid, const char *text, uint32_t text_len) {
+    char ikc_path[640];
+    if (wr_ikc_chapter_path(ic, book, uid, ikc_path, sizeof(ikc_path)) != WR_OK
+        || !ensure_parent_dir_test(ikc_path)) {
+        return false;
+    }
+    ikb_stdio_file_t sf;
+    ikb_io_t io;
+    if (ikb_stdio_open_rw(&sf, ikc_path, true, &io) != IKB_OK) {
+        return false;
+    }
+    ikc_build_meta_t meta;
+    memset(&meta, 0, sizeof(meta));
+    meta.chapter_uid   = (uint32_t)uid;
+    meta.flags         = IKC_FLAG_TEXT_VERBATIM;
+    meta.text_codec    = (uint8_t)IKB_CODEC_RAW;
+    meta.compute_utf16 = true;
+    meta.text          = text;
+    meta.text_size     = text_len;
+    ikc_header_t hdr;
+    ikb_err_t err = ikc_write(&io, &meta, NULL, NULL, NULL, &hdr);
+    ikb_stdio_close(&sf);
+    return err == IKB_OK;
+}
+
+/* Construct ASCII chapter text for BookA uid=101 so that at 684x1216 / 28px:
+ *   - UTF-16 offset 600 lies on page 0, and
+ *   - page 1 starts at EXACTLY UTF-16 offset 610! */
+static bool build_tuned_600_610_chapter(wr_client_t *ic, const wr_book_t *book,
+                                        const ibr_pal_t *pal) {
+    rd_layout_cfg_t lcfg;
+    rd_layout_cfg_default(&lcfg);
+    lcfg.viewport_w    = 684u;
+    lcfg.viewport_h    = 1216u;
+    lcfg.base_size_px  = 28u;
+    lcfg.margin_bottom = 44u;
+
+    /* Probe exact non-wrapping lines per page using short 10-char lines ("0123456789\n") */
+    char tuned[4096];
+    size_t lp = 0u;
+    for (int i = 0; i < 120; i++) {
+        int n = snprintf(tuned + lp, sizeof(tuned) - lp, "0123456789\n");
+        lp += (size_t)n;
+    }
+    tuned[--lp] = '\0';
+    if (!write_plain_ikc_for_chapter(ic, book, 101, tuned, (uint32_t)lp)) {
+        return false;
+    }
+
+    wr_ikb_stdio_chapter_t sch;
+    if (wr_ikb_open_stdio_chapter(ic, book, 101, NULL, &sch) != WR_OK) {
+        return false;
+    }
+    void *owner = NULL;
+    ikc_chapter_view_t view;
+    ikb_err_t err = ikc_load_meta_and_text(&sch.reader, &pal->large_alloc, &pal->large_alloc,
+                                           &owner, &view);
+    wr_ikb_close_stdio_chapter(&sch);
+    if (err != IKB_OK) {
+        return false;
+    }
+
+    rd_layout_t lay;
+    memset(&lay, 0, sizeof(lay));
+    err = rd_layout_build(&lay, &view, &pal->book_font, &lcfg, &pal->large_alloc);
+    uint32_t lines_p0 = 0u;
+    if (err == IKB_OK && lay.page_count >= 2u) {
+        lines_p0 = rd_layout_page_offset(&lay, 1u) / 11u;
+        rd_layout_free(&lay);
+    }
+    pal->large_alloc.free(pal->large_alloc.ctx, owner);
+    if (lines_p0 < 2u) {
+        return false;
+    }
+
+    /* Distribute 610 bytes evenly across lines_p0 non-wrapping lines (each ~18-24 chars
+     * at 28px on 684px -> guaranteed 0 wrapping!) so page 1 starts at LITERALLY 610! */
+    uint32_t base_per_line = 610u / lines_p0;
+    uint32_t rem           = 610u % lines_p0;
+    lp = 0u;
+    for (uint32_t li = 0u; li < lines_p0; li++) {
+        uint32_t want = base_per_line + ((li < rem) ? 1u : 0u);
+        for (uint32_t c = 0u; c + 1u < want; c++) {
+            tuned[lp++] = (char)('a' + (c % 26u));
+        }
+        tuned[lp++] = '\n';
+    }
+    for (uint32_t li = 0u; li < 120u && lp + 24u < sizeof(tuned); li++) {
+        int n = snprintf(tuned + lp, sizeof(tuned) - lp, "0123456789abcdef\n");
+        lp += (size_t)n;
+    }
+    tuned[--lp] = '\0';
+    if (!write_plain_ikc_for_chapter(ic, book, 101, tuned, (uint32_t)lp)) {
+        return false;
+    }
+
+    if (wr_ikb_open_stdio_chapter(ic, book, 101, NULL, &sch) != WR_OK) {
+        return false;
+    }
+    owner = NULL;
+    err = ikc_load_meta_and_text(&sch.reader, &pal->large_alloc, &pal->large_alloc,
+                                 &owner, &view);
+    wr_ikb_close_stdio_chapter(&sch);
+    if (err != IKB_OK) {
+        return false;
+    }
+    memset(&lay, 0, sizeof(lay));
+    err = rd_layout_build(&lay, &view, &pal->book_font, &lcfg, &pal->large_alloc);
+    uint32_t page_start = 0u;
+    if (err == IKB_OK && lay.page_count >= 2u) {
+        page_start = rd_layout_page_offset(&lay, 1u);
+        rd_layout_free(&lay);
+    }
+    pal->large_alloc.free(pal->large_alloc.ctx, owner);
+    return page_start == 610u;
+}
+
+static void delete_book_progress_files(wr_client_t *ic, const char *book_id, int32_t ver) {
+    const char *exts[4] = { "wrp", "wrp.bak", "wrq", "wrq.bak" };
+    for (int i = 0; i < 4; i++) {
+        char p[640];
+        if (wr_store_progress_path(ic, book_id, ver, exts[i], p, sizeof(p)) == WR_OK) {
+            (void)unlink(p);
+        }
+    }
+}
+
+static void run_p1_cloud_sync_and_conflict_for_entry(bool use_dynamic) {
+    char root_dir[512], cache_dir[560];
+    make_temp_dir(use_dynamic ? "p1_sync_dyn" : "p1_sync_stat", root_dir, sizeof(root_dir));
+    snprintf(cache_dir, sizeof(cache_dir), "%s/cache", root_dir);
+    CHECK(mkdir(cache_dir, 0755) == 0);
+    CHECK(populate_offline_weread_fixture(cache_dir));
+
+    ibr_pal_posix_cfg_t pcfg;
+    ibr_pal_posix_cfg_default(&pcfg, IBR_PROFILE_S31);
+    pcfg.network_online = true;
+    pcfg.manual_io_mode = false;
+    ibr_pal_posix_t *pal_p = NULL;
+    ibr_pal_t pal;
+    CHECK(ibr_pal_posix_init(&pal_p, &pcfg, &pal) == IKB_OK);
+
+    wr_hal_t ihal;
+    wr_client_t *ic = open_inspector_client(cache_dir, &ihal);
+    CHECK(ic != NULL);
+
+    wr_book_t book_a;
+    memset(&book_a, 0, sizeof(book_a));
+    snprintf(book_a.book_id, sizeof(book_a.book_id), "%s", "BOOK_A");
+    book_a.version = 1;
+    book_a.format  = WR_FORMAT_EPUB;
+    CHECK(build_tuned_600_610_chapter(ic, &book_a, &pal));
+    delete_book_progress_files(ic, "BOOK_A", 1);
+
+    p1_sync_mock_t st;
+    memset(&st, 0, sizeof(st));
+    pthread_mutex_init(&st.mu, NULL);
+    st.present        = true;
+    st.chapter_uid    = 101;
+    st.chapter_idx    = 1;
+    st.chapter_offset = 600;
+    st.percent        = 20;
+    st.updated        = 1800000000LL;
+    g_p1_sync = &st;
+
+    ibr_shell_cfg_t scfg;
+    ibr_shell_cfg_default(&scfg);
+    scfg.pal                  = &pal;
+    scfg.cache_dir            = cache_dir;
+    scfg.default_font_size_px = 28u;
+    scfg.enable_prerender     = false;
+    ibr_shell_t *shell = NULL;
+    CHECK(ibr_shell_create(&shell, &scfg) == IKB_OK);
+
+    dual_entry_t de;
+    CHECK(dual_entry_open(&de, use_dynamic));
+    de.set_http(&k_p1_sync_http);
+
+    void *pctx = NULL;
+    CHECK(ibr_shell_add_provider(shell, de.prov, &pctx) == IKB_OK);
+    CHECK(ibr_shell_present_if_needed(shell) == IKB_OK);
+
+    /* ---- 7A: First Cloud Resume from 600 -> Turn to 610 -> 1 POST -> Confirmed -> Restart ---- */
+    CHECK(shell_select_list_item_matching(shell, de.prov, pctx, "甲书"));
+    pal.task.wait_idle(pal.task.ctx);
+    CHECK(ibr_shell_poll_providers(shell) == IKB_OK);
+
+    /* Verified baseline 600 adopted with pending=false, blocked=false, known=true! */
+    wr_sync_record_t rec;
+    CHECK(wr_sync_load_record(ic, "BOOK_A", 1, &rec) == WR_OK);
+    CHECK(rec.known && !rec.pending && !rec.blocked);
+    CHECK(rec.base.present && rec.base.chapter_uid == 101 && rec.base.chapter_offset == 600);
+
+    const rd_session_t *sess = ibr_shell_reader_session(shell);
+    CHECK(sess != NULL && !sess->cur.missing && sess->cur.chapter_uid == 101u);
+    rd_page_info_t pinfo;
+    CHECK(rd_session_get_page_info(sess, &pinfo) == IKB_OK);
+    CHECK(600u >= pinfo.text_offset && 600u < pinfo.text_end_offset);
+
+    /* Turn 1 page -> lands at EXACT UTF-16 offset 610! */
+    ibr_event_t ev_next = { IBR_EVT_KEY, IBR_KEY_NEXT, 0, 0 };
+    CHECK(ibr_shell_handle_event(shell, &ev_next, NULL) == IKB_OK);
+    CHECK(wr_sync_load_record(ic, "BOOK_A", 1, &rec) == WR_OK);
+    CHECK(rec.pending && !rec.blocked && rec.known);
+    CHECK(rec.units == 610 && rec.base.chapter_offset == 600);
+
+    /* Sync once -> EXACTLY 1 POST of 610, readback confirms pending=false, blocked=false! */
+    CHECK(de.prov->on_action(pctx, WRA_ACT_SYNC_CLOUD) == IKB_OK);
+    pal.task.wait_idle(pal.task.ctx);
+    CHECK(ibr_shell_poll_providers(shell) == IKB_OK);
+    CHECK(st.post_count == 1 && st.last_post_offset == 610 && st.chapter_offset == 610);
+
+    CHECK(wr_sync_load_record(ic, "BOOK_A", 1, &rec) == WR_OK);
+    CHECK(!rec.pending && !rec.blocked && rec.known);
+    CHECK(rec.base.chapter_offset == 610);
+
+    /* Restart provider -> reopen BookA -> still restores exact 610 page! */
+    CHECK(ibr_shell_remove_provider(shell, de.prov) == IKB_OK);
+    pctx = NULL;
+    CHECK(ibr_shell_add_provider(shell, de.prov, &pctx) == IKB_OK);
+    CHECK(ibr_shell_present_if_needed(shell) == IKB_OK);
+    CHECK(shell_select_list_item_matching(shell, de.prov, pctx, "甲书"));
+    pal.task.wait_idle(pal.task.ctx);
+    CHECK(ibr_shell_poll_providers(shell) == IKB_OK);
+    sess = ibr_shell_reader_session(shell);
+    CHECK(sess != NULL && !sess->cur.missing);
+    CHECK(rd_session_get_page_info(sess, &pinfo) == IKB_OK);
+    CHECK(610u >= pinfo.text_offset && 610u < pinfo.text_end_offset);
+
+    /* ---- 7B: Conflict Detection (0 POST) + Dismiss + Use Cloud (650) ---- */
+    ibr_event_t ev_back = { IBR_EVT_KEY, IBR_KEY_BACK, 0, 0 };
+    CHECK(ibr_shell_handle_event(shell, &ev_back, NULL) == IKB_OK);
+    pal.task.wait_idle(pal.task.ctx);
+
+    delete_book_progress_files(ic, "BOOK_A", 1);
+    pthread_mutex_lock(&st.mu);
+    st.chapter_offset = 600;
+    st.updated        = 1800000000LL;
+    st.post_count     = 0;
+    pthread_mutex_unlock(&st.mu);
+
+    CHECK(shell_select_list_item_matching(shell, de.prov, pctx, "甲书"));
+    pal.task.wait_idle(pal.task.ctx);
+    CHECK(ibr_shell_poll_providers(shell) == IKB_OK);
+    CHECK(ibr_shell_handle_event(shell, &ev_next, NULL) == IKB_OK); /* local 600 -> 610 */
+
+    /* Another device advances server 600 -> 650! */
+    pthread_mutex_lock(&st.mu);
+    st.chapter_offset = 650;
+    st.updated        = 1800000100LL;
+    pthread_mutex_unlock(&st.mu);
+
+    /* Auto-sync via exit -> MUST send 0 POST, keep blocked=true, show conflict modal! */
+    CHECK(ibr_shell_handle_event(shell, &ev_back, NULL) == IKB_OK);
+    pal.task.wait_idle(pal.task.ctx);
+    CHECK(ibr_shell_poll_providers(shell) == IKB_OK);
+    CHECK(st.post_count == 0);
+    CHECK(ibr_shell_active_view_kind(shell) == IBR_VIEW_MODAL);
+
+    ibr_view_desc_t vd;
+    CHECK(de.prov->describe_view(pctx, &vd) == IKB_OK && vd.kind == IBR_VIEW_MODAL);
+    CHECK(vd.modal.title != NULL && strstr(vd.modal.title, "冲突") != NULL);
+    CHECK(vd.modal.body != NULL && strstr(vd.modal.body, "610") != NULL
+          && strstr(vd.modal.body, "650") != NULL);
+    CHECK(vd.modal.button_count == 3u);
+
+    CHECK(wr_sync_load_record(ic, "BOOK_A", 1, &rec) == WR_OK);
+    CHECK(rec.pending && rec.blocked);
+
+    /* Dismiss -> returns to shelf, record stays blocked; clicking Sync reopens modal with 0 POST */
+    CHECK(de.prov->on_action(pctx, WRA_ACT_CONFLICT_DISMISS) == IKB_OK);
+    CHECK(ibr_shell_present_if_needed(shell) == IKB_OK);
+    CHECK(ibr_shell_active_view_kind(shell) == IBR_VIEW_LIST);
+    CHECK(de.prov->on_action(pctx, WRA_ACT_SYNC_CLOUD) == IKB_OK);
+    pal.task.wait_idle(pal.task.ctx);
+    CHECK(ibr_shell_poll_providers(shell) == IKB_OK);
+    CHECK(st.post_count == 0);
+    CHECK(ibr_shell_active_view_kind(shell) == IBR_VIEW_MODAL);
+
+    /* Choose USE_CLOUD -> lands on 650, pending=false, blocked=false; next turn syncs cleanly! */
+    CHECK(de.prov->on_action(pctx, WRA_ACT_CONFLICT_USE_CLOUD) == IKB_OK);
+    CHECK(ibr_shell_present_if_needed(shell) == IKB_OK);
+    CHECK(ibr_shell_active_view_kind(shell) == IBR_VIEW_READER);
+    sess = ibr_shell_reader_session(shell);
+    CHECK(sess != NULL && !sess->cur.missing && sess->cur.chapter_uid == 101u);
+    CHECK(rd_session_get_page_info(sess, &pinfo) == IKB_OK);
+    CHECK(650u >= pinfo.text_offset && 650u < pinfo.text_end_offset);
+
+    CHECK(wr_sync_load_record(ic, "BOOK_A", 1, &rec) == WR_OK);
+    CHECK(!rec.pending && !rec.blocked && rec.known && rec.base.chapter_offset == 650);
+
+    CHECK(ibr_shell_handle_event(shell, &ev_next, NULL) == IKB_OK);
+    CHECK(de.prov->on_action(pctx, WRA_ACT_SYNC_CLOUD) == IKB_OK);
+    pal.task.wait_idle(pal.task.ctx);
+    CHECK(ibr_shell_poll_providers(shell) == IKB_OK);
+    CHECK(st.post_count == 1 && st.chapter_offset > 650);
+    CHECK(wr_sync_load_record(ic, "BOOK_A", 1, &rec) == WR_OK);
+    CHECK(!rec.pending && !rec.blocked);
+
+    /* ---- 7C: Conflict + KEEP_LOCAL (with network failure retry -> then succeeds!) ---- */
+    CHECK(ibr_shell_handle_event(shell, &ev_back, NULL) == IKB_OK);
+    pal.task.wait_idle(pal.task.ctx);
+
+    delete_book_progress_files(ic, "BOOK_A", 1);
+    pthread_mutex_lock(&st.mu);
+    st.chapter_offset = 600;
+    st.updated        = 1800000000LL;
+    st.post_count     = 0;
+    st.fail_network   = false;
+    pthread_mutex_unlock(&st.mu);
+
+    CHECK(shell_select_list_item_matching(shell, de.prov, pctx, "甲书"));
+    pal.task.wait_idle(pal.task.ctx);
+    CHECK(ibr_shell_poll_providers(shell) == IKB_OK);
+    CHECK(ibr_shell_handle_event(shell, &ev_next, NULL) == IKB_OK); /* local -> 610 */
+
+    pthread_mutex_lock(&st.mu);
+    st.chapter_offset = 650;
+    st.updated        = 1800000200LL;
+    pthread_mutex_unlock(&st.mu);
+
+    CHECK(de.prov->on_action(pctx, WRA_ACT_SYNC_CLOUD) == IKB_OK);
+    pal.task.wait_idle(pal.task.ctx);
+    CHECK(ibr_shell_poll_providers(shell) == IKB_OK);
+    CHECK(st.post_count == 0 && ibr_shell_active_view_kind(shell) == IBR_VIEW_MODAL);
+
+    /* Inject network failure during KEEP_LOCAL push -> record stays retryable (pending=true, blocked=false)! */
+    pthread_mutex_lock(&st.mu);
+    st.fail_network = true;
+    pthread_mutex_unlock(&st.mu);
+
+    CHECK(de.prov->on_action(pctx, WRA_ACT_CONFLICT_KEEP_LOCAL) == IKB_OK);
+    CHECK(ibr_shell_present_if_needed(shell) == IKB_OK);
+    pal.task.wait_idle(pal.task.ctx);
+    CHECK(ibr_shell_poll_providers(shell) == IKB_OK);
+    CHECK(st.post_count == 0);
+    CHECK(wr_sync_load_record(ic, "BOOK_A", 1, &rec) == WR_OK);
+    CHECK(rec.pending && !rec.blocked && rec.known && rec.units == 610
+          && rec.base.chapter_offset == 650);
+
+    /* Restore network -> retry Sync -> pushes 610 and confirms! */
+    pthread_mutex_lock(&st.mu);
+    st.fail_network = false;
+    pthread_mutex_unlock(&st.mu);
+
+    CHECK(de.prov->on_action(pctx, WRA_ACT_SYNC_CLOUD) == IKB_OK);
+    pal.task.wait_idle(pal.task.ctx);
+    CHECK(ibr_shell_poll_providers(shell) == IKB_OK);
+    CHECK(st.post_count == 1 && st.chapter_offset == 610);
+    CHECK(wr_sync_load_record(ic, "BOOK_A", 1, &rec) == WR_OK);
+    CHECK(!rec.pending && !rec.blocked && rec.known && rec.base.chapter_offset == 610);
+
+    /* Subsequent page turn syncs cleanly */
+    CHECK(ibr_shell_handle_event(shell, &ev_next, NULL) == IKB_OK);
+    CHECK(de.prov->on_action(pctx, WRA_ACT_SYNC_CLOUD) == IKB_OK);
+    pal.task.wait_idle(pal.task.ctx);
+    CHECK(ibr_shell_poll_providers(shell) == IKB_OK);
+    CHECK(st.post_count == 2 && st.chapter_offset > 610);
+
+    CHECK(ibr_shell_remove_provider(shell, de.prov) == IKB_OK);
+    dual_entry_close(&de);
+    ibr_shell_destroy(shell);
+    wr_client_destroy(ic);
+
+    ibr_pal_mem_stats_t mst;
+    ibr_pal_posix_mem_stats(pal_p, &mst);
+    CHECK(mst.fast_live_bytes == 0u && mst.large_live_bytes == 0u);
+    CHECK(ibr_pal_posix_open_file_count(pal_p) == 0u);
+    ibr_pal_posix_destroy(pal_p);
+
+    g_p1_sync = NULL;
+    pthread_mutex_destroy(&st.mu);
+    rm_rf(root_dir);
+}
+
+static void test_p1_verified_cloud_resume_and_conflict_resolution(void) {
+    run_p1_cloud_sync_and_conflict_for_entry(false);
+    if (g_tests_failed > 0) return;
+#ifdef WRA_PLUGIN_MODULE_PATH
+    run_p1_cloud_sync_and_conflict_for_entry(true);
+#endif
+}
+
+/* =========================================================================
+ * Test 8 (Plan B P1): Late Chapter Materialization Must Never Undo Navigation
+ * ========================================================================= */
+static void run_p1_late_materialize_for_entry(bool use_dynamic) {
+    char root_dir[512], cache_dir[560];
+    make_temp_dir(use_dynamic ? "p1_latemat_dyn" : "p1_latemat_stat", root_dir, sizeof(root_dir));
+    snprintf(cache_dir, sizeof(cache_dir), "%s/cache", root_dir);
+    CHECK(mkdir(cache_dir, 0755) == 0);
+    CHECK(populate_offline_weread_fixture(cache_dir));
+
+    wr_hal_t ihal;
+    wr_client_t *ic = open_inspector_client(cache_dir, &ihal);
+    CHECK(ic != NULL);
+
+    wr_book_t book_a;
+    memset(&book_a, 0, sizeof(book_a));
+    snprintf(book_a.book_id, sizeof(book_a.book_id), "%s", "BOOK_A");
+    book_a.version = 1;
+    book_a.format  = WR_FORMAT_EPUB;
+
+    /* Measure valid non-zero cloud UTF-16 offset inside BookA uid=102, then remove 102.ikc! */
+    CHECK(wr_raw_chapter_unpack_to_ikc(ic, &book_a, 102) == WR_OK);
+    int32_t cloud_u16 = -1;
+    uint32_t expected_u8 = 0u;
+    for (uint32_t cand = 1200u; cand < 1220u; cand++) {
+        if (wr_ikb_chapter_utf8_to_utf16(ic, &book_a, 102, cand, &cloud_u16) == WR_OK
+            && cloud_u16 > 0) {
+            expected_u8 = cand;
+            break;
+        }
+    }
+    CHECK(cloud_u16 > 0 && expected_u8 >= 1200u);
+
+    char ikc_a_102[640];
+    CHECK(wr_ikc_chapter_path(ic, &book_a, 102, ikc_a_102, sizeof(ikc_a_102)) == WR_OK);
+
+    /* Save shelf with BookA (cloud hint at uid=102, cloud_u16) and BookB */
+    wr_book_t sbooks[2];
+    memset(sbooks, 0, sizeof(sbooks));
+    snprintf(sbooks[0].book_id, sizeof(sbooks[0].book_id), "%s", "BOOK_A");
+    snprintf(sbooks[0].title, sizeof(sbooks[0].title), "%s", "甲书 · 补章防劫持");
+    snprintf(sbooks[0].author, sizeof(sbooks[0].author), "%s", "作者甲");
+    snprintf(sbooks[0].format_str, sizeof(sbooks[0].format_str), "%s", "epub");
+    sbooks[0].format                  = WR_FORMAT_EPUB;
+    sbooks[0].version                 = 1;
+    sbooks[0].chapter_size            = 3;
+    sbooks[0].progress_chapter_uid    = 102;
+    sbooks[0].progress_chapter_idx    = 2;
+    sbooks[0].progress_chapter_offset = cloud_u16;
+    sbooks[0].read_update_time        = 1890000000LL;
+
+    snprintf(sbooks[1].book_id, sizeof(sbooks[1].book_id), "%s", "BOOK_B");
+    snprintf(sbooks[1].title, sizeof(sbooks[1].title), "%s", "乙书");
+    snprintf(sbooks[1].author, sizeof(sbooks[1].author), "%s", "作者乙");
+    snprintf(sbooks[1].format_str, sizeof(sbooks[1].format_str), "%s", "epub");
+    sbooks[1].format       = WR_FORMAT_EPUB;
+    sbooks[1].version      = 1;
+    sbooks[1].chapter_size = 2;
+    CHECK(wr_store_save_shelf(ic, sbooks, 2u) == WR_OK);
+
+    ibr_pal_posix_cfg_t pcfg;
+    ibr_pal_posix_cfg_default(&pcfg, IBR_PROFILE_S31);
+    pcfg.network_online = false;
+    pcfg.manual_io_mode = true;
+    ibr_pal_posix_t *pal_p = NULL;
+    ibr_pal_t pal;
+    CHECK(ibr_pal_posix_init(&pal_p, &pcfg, &pal) == IKB_OK);
+
+    ibr_shell_cfg_t scfg;
+    ibr_shell_cfg_default(&scfg);
+    scfg.pal              = &pal;
+    scfg.cache_dir        = cache_dir;
+    scfg.enable_prerender = false;
+    ibr_shell_t *shell = NULL;
+    CHECK(ibr_shell_create(&shell, &scfg) == IKB_OK);
+
+    dual_entry_t de;
+    CHECK(dual_entry_open(&de, use_dynamic));
+    void *pctx = NULL;
+    CHECK(ibr_shell_add_provider(shell, de.prov, &pctx) == IKB_OK);
+    CHECK(ibr_shell_present_if_needed(shell) == IKB_OK);
+
+    /* Capture direct-cache-hit baseline page & framebuffer hash for (102, cloud_u16) */
+    CHECK(shell_select_list_item_matching(shell, de.prov, pctx, "甲书"));
+    const rd_session_t *sess = ibr_shell_reader_session(shell);
+    CHECK(sess != NULL && !sess->cur.missing && sess->cur.chapter_uid == 102u);
+    uint32_t direct_page = sess->cur_page;
+    CHECK(direct_page > 0u);
+    rd_fb_t fb_dir;
+    CHECK(ibr_pal_posix_get_last_frame(pal_p, &fb_dir, NULL, NULL));
+    size_t fb_len = (size_t)fb_dir.stride * (size_t)fb_dir.height;
+    uint64_t direct_hash = fnv1a_bytes(fb_dir.pixels, fb_len);
+
+    ibr_event_t ev_back = { IBR_EVT_KEY, IBR_KEY_BACK, 0, 0 };
+    ibr_event_t ev_next = { IBR_EVT_KEY, IBR_KEY_NEXT, 0, 0 };
+    ibr_event_t ev_prev = { IBR_EVT_KEY, IBR_KEY_PREV, 0, 0 };
+    CHECK(ibr_shell_handle_event(shell, &ev_back, NULL) == IKB_OK);
+
+    /* ---- Group A: User turns 102 (placeholder) -> 103 (cached) BEFORE 102 finishes! ---- */
+    CHECK(unlink(ikc_a_102) == 0);
+    delete_book_progress_files(ic, "BOOK_A", 1);
+
+    CHECK(shell_select_list_item_matching(shell, de.prov, pctx, "甲书"));
+    sess = ibr_shell_reader_session(shell);
+    CHECK(sess != NULL && sess->cur.missing && sess->cur.chapter_uid == 102u);
+    CHECK(ibr_pal_posix_pending_io_count(pal_p) == 1u);
+
+    /* Turn to cached chapter 103 and advance 1 page inside 103! */
+    CHECK(ibr_shell_handle_event(shell, &ev_next, NULL) == IKB_OK);
+    CHECK(ibr_shell_handle_event(shell, &ev_next, NULL) == IKB_OK);
+    sess = ibr_shell_reader_session(shell);
+    CHECK(sess != NULL && !sess->cur.missing && sess->cur.chapter_uid == 103u);
+    uint32_t page_103   = sess->cur_page;
+    uint32_t anchor_103 = sess->anchor_offset;
+    CHECK(anchor_103 > 0u);
+    rd_fb_t fb_103;
+    CHECK(ibr_pal_posix_get_last_frame(pal_p, &fb_103, NULL, NULL));
+    uint64_t hash_103 = fnv1a_bytes(fb_103.pixels, fb_len);
+
+    /* Release paused 102 materialization & poll UI! */
+    CHECK(ibr_pal_posix_step_io(pal_p));
+    CHECK(file_exists_reg(ikc_a_102));
+    CHECK(ibr_shell_poll_providers(shell) == IKB_OK);
+
+    /* Current chapter, page, anchor, framebuffer, and disk .wrp MUST STAY ON 103! */
+    sess = ibr_shell_reader_session(shell);
+    CHECK(sess != NULL && !sess->cur.missing && sess->cur.chapter_uid == 103u);
+    CHECK(sess->cur_page == page_103 && sess->anchor_offset == anchor_103);
+    CHECK(ibr_pal_posix_get_last_frame(pal_p, &fb_103, NULL, NULL));
+    CHECK(fnv1a_bytes(fb_103.pixels, fb_len) == hash_103);
+    wr_position_t disk_pos;
+    CHECK(wr_sync_load_position(ic, "BOOK_A", 1, &disk_pos) == WR_OK);
+    CHECK(disk_pos.uid == 103 && disk_pos.offset == anchor_103);
+
+    CHECK(ibr_shell_handle_event(shell, &ev_back, NULL) == IKB_OK);
+
+    /* ---- Group B (Control): Stay on 102 waiting -> lands on exact direct-cache page! ---- */
+    CHECK(unlink(ikc_a_102) == 0);
+    delete_book_progress_files(ic, "BOOK_A", 1);
+
+    CHECK(shell_select_list_item_matching(shell, de.prov, pctx, "甲书"));
+    sess = ibr_shell_reader_session(shell);
+    CHECK(sess != NULL && sess->cur.missing && sess->cur.chapter_uid == 102u);
+    CHECK(ibr_pal_posix_step_io(pal_p));
+    CHECK(ibr_shell_poll_providers(shell) == IKB_OK);
+
+    sess = ibr_shell_reader_session(shell);
+    CHECK(sess != NULL && !sess->cur.missing && sess->cur.chapter_uid == 102u);
+    CHECK(sess->cur_page == direct_page);
+    rd_page_info_t pinfo;
+    CHECK(rd_session_get_page_info(sess, &pinfo) == IKB_OK);
+    CHECK(expected_u8 >= pinfo.text_offset && expected_u8 < pinfo.text_end_offset);
+    rd_fb_t fb_ctrl;
+    CHECK(ibr_pal_posix_get_last_frame(pal_p, &fb_ctrl, NULL, NULL));
+    CHECK(fnv1a_bytes(fb_ctrl.pixels, fb_len) == direct_hash);
+
+    CHECK(ibr_shell_handle_event(shell, &ev_back, NULL) == IKB_OK);
+
+    /* ---- Group C: Leave 102 -> 103 -> manually return to 102 BEFORE 102 finishes ---- */
+    CHECK(unlink(ikc_a_102) == 0);
+    delete_book_progress_files(ic, "BOOK_A", 1);
+
+    CHECK(shell_select_list_item_matching(shell, de.prov, pctx, "甲书"));
+    CHECK(ibr_shell_reader_session(shell)->cur.missing);
+    CHECK(ibr_shell_handle_event(shell, &ev_next, NULL) == IKB_OK); /* -> 103 (cancels pending!) */
+    CHECK(ibr_shell_reader_session(shell)->cur.chapter_uid == 103u);
+    CHECK(ibr_shell_handle_event(shell, &ev_prev, NULL) == IKB_OK); /* manually back to 102 */
+    CHECK(ibr_shell_reader_session(shell)->cur.chapter_uid == 102u);
+    CHECK(ibr_shell_reader_session(shell)->cur.missing);
+
+    CHECK(ibr_pal_posix_step_io(pal_p));
+    CHECK(ibr_shell_poll_providers(shell) == IKB_OK);
+
+    /* Must NOT hijack back to old cloud_u16 page (`direct_page`); stays at manual return page 0! */
+    sess = ibr_shell_reader_session(shell);
+    CHECK(sess != NULL && !sess->cur.missing && sess->cur.chapter_uid == 102u);
+    CHECK(sess->cur_page != direct_page);
+
+    CHECK(ibr_shell_handle_event(shell, &ev_back, NULL) == IKB_OK);
+
+    /* ---- Group D: Switch to BookB AND Close+Reopen BookA(101) while BookA(102) pending ---- */
+    CHECK(unlink(ikc_a_102) == 0);
+    delete_book_progress_files(ic, "BOOK_A", 1);
+    CHECK(shell_select_list_item_matching(shell, de.prov, pctx, "甲书"));
+    CHECK(ibr_shell_reader_session(shell)->cur.missing);
+    CHECK(ibr_shell_handle_event(shell, &ev_back, NULL) == IKB_OK);
+    CHECK(shell_select_list_item_matching(shell, de.prov, pctx, "乙书"));
+    CHECK(ibr_shell_reader_session(shell)->cur.chapter_uid == 101u);
+    CHECK(ibr_pal_posix_step_io(pal_p));
+    CHECK(ibr_shell_poll_providers(shell) == IKB_OK);
+    sess = ibr_shell_reader_session(shell);
+    CHECK(sess != NULL && strstr(sess->cur.view.text, "BookB_Bravo") != NULL);
+    CHECK(ibr_shell_handle_event(shell, &ev_back, NULL) == IKB_OK);
+
+    /* Close + Reopen same book (BookA on chapter 101 via TOC) while old 102 job finishes! */
+    CHECK(unlink(ikc_a_102) == 0);
+    delete_book_progress_files(ic, "BOOK_A", 1);
+    CHECK(shell_select_list_item_matching(shell, de.prov, pctx, "甲书"));
+    CHECK(ibr_shell_reader_session(shell)->cur.missing && ibr_shell_reader_session(shell)->cur.chapter_uid == 102u);
+    CHECK(ibr_shell_handle_event(shell, &ev_back, NULL) == IKB_OK);
+    CHECK(de.prov->on_action(pctx, WRA_ACT_CACHE_MGR) == IKB_OK);
+    CHECK(ibr_shell_present_if_needed(shell) == IKB_OK);
+    CHECK(shell_select_list_item_matching(shell, de.prov, pctx, "甲书"));
+    CHECK(de.prov->on_select_item(pctx, 0u) == IKB_OK); /* reopen BookA at chapter 101 */
+    CHECK(ibr_shell_present_if_needed(shell) == IKB_OK);
+    CHECK(ibr_shell_reader_session(shell)->cur.chapter_uid == 101u);
+    CHECK(ibr_pal_posix_step_io(pal_p));
+    CHECK(ibr_shell_poll_providers(shell) == IKB_OK);
+    sess = ibr_shell_reader_session(shell);
+    CHECK(sess != NULL && !sess->cur.missing && sess->cur.chapter_uid == 101u);
+
+    CHECK(ibr_pal_posix_pending_io_count(pal_p) == 0u);
+    CHECK(ibr_shell_remove_provider(shell, de.prov) == IKB_OK);
+    dual_entry_close(&de);
+    ibr_shell_destroy(shell);
+    wr_client_destroy(ic);
+
+    ibr_pal_mem_stats_t mst;
+    ibr_pal_posix_mem_stats(pal_p, &mst);
+    CHECK(mst.fast_live_bytes == 0u && mst.large_live_bytes == 0u);
+    CHECK(ibr_pal_posix_open_file_count(pal_p) == 0u);
+    ibr_pal_posix_destroy(pal_p);
+    rm_rf(root_dir);
+}
+
+static void test_p1_late_materialization_never_undoes_navigation(void) {
+    run_p1_late_materialize_for_entry(false);
+    if (g_tests_failed > 0) return;
+#ifdef WRA_PLUGIN_MODULE_PATH
+    run_p1_late_materialize_for_entry(true);
+#endif
+}
+
+/* =========================================================================
+ * Test 9 (Plan B P2): Wake Re-Check of Active Placeholder Chapter &
+ *                     Fail-Closed Mount Guard (0 Storage Reads on Fail)
+ * ========================================================================= */
+typedef struct {
+    ikb_err_t (*orig_reattach)(void *ctx);
+    void       *orig_fs_ctx;
+    bool        fail_reattach;
+    uint32_t    storage_begin_calls;
+} p2_wake_guard_t;
+
+static ikb_err_t wrapped_reattach_all(void *raw) {
+    p2_wake_guard_t *g = (p2_wake_guard_t *)raw;
+    if (g->fail_reattach) {
+        return IKB_ERR_IO;
+    }
+    return g->orig_reattach(g->orig_fs_ctx);
+}
+
+static bool p2_storage_begin(void *raw, void **out_tok) {
+    p2_wake_guard_t *g = (p2_wake_guard_t *)raw;
+    g->storage_begin_calls++;
+    *out_tok = g;
+    return true;
+}
+
+static void p2_storage_end(void *raw, void *tok) {
+    (void)raw;
+    (void)tok;
+}
+
+static void run_p2_wake_recheck_for_entry(bool use_dynamic) {
+    char root_dir[512], cache_dir[560];
+    make_temp_dir(use_dynamic ? "p2_wake_dyn" : "p2_wake_stat", root_dir, sizeof(root_dir));
+    snprintf(cache_dir, sizeof(cache_dir), "%s/cache", root_dir);
+    CHECK(mkdir(cache_dir, 0755) == 0);
+    CHECK(populate_offline_weread_fixture(cache_dir));
+
+    wr_hal_t ihal;
+    wr_client_t *ic = open_inspector_client(cache_dir, &ihal);
+    CHECK(ic != NULL);
+
+    wr_book_t book_a;
+    memset(&book_a, 0, sizeof(book_a));
+    snprintf(book_a.book_id, sizeof(book_a.book_id), "%s", "BOOK_A");
+    book_a.version = 1;
+    book_a.format  = WR_FORMAT_EPUB;
+
+    char ikc_a_102[640];
+    CHECK(wr_ikc_chapter_path(ic, &book_a, 102, ikc_a_102, sizeof(ikc_a_102)) == WR_OK);
+
+    const uint32_t target_off = 1400u;
+    wr_position_t pos_102;
+    memset(&pos_102, 0, sizeof(pos_102));
+    pos_102.uid      = 102;
+    pos_102.offset   = target_off;
+    pos_102.chapter  = 2u;
+    pos_102.chapters = 3u;
+    pos_102.page     = 2u;
+    pos_102.pages    = 4u;
+    pos_102.sequence = 10u;
+    pos_102.updated  = 1735600100LL;
+    CHECK(wr_sync_save_position(ic, "BOOK_A", 1, &pos_102) == WR_OK);
+
+    ibr_pal_posix_cfg_t pcfg;
+    ibr_pal_posix_cfg_default(&pcfg, IBR_PROFILE_S31);
+    pcfg.network_online = false;
+    pcfg.manual_io_mode = true;
+    ibr_pal_posix_t *pal_p = NULL;
+    ibr_pal_t pal;
+    CHECK(ibr_pal_posix_init(&pal_p, &pcfg, &pal) == IKB_OK);
+
+    p2_wake_guard_t guard;
+    memset(&guard, 0, sizeof(guard));
+    guard.orig_reattach = pal.fs.reattach_all;
+    guard.orig_fs_ctx   = pal.fs.ctx;
+    /* Keep other fs callbacks bound to pal_p; only override reattach_all via a thin
+     * wrapper? Wait: pal.fs.ctx is shared by all fs callbacks, so wrap only when
+     * testing failed mount via a small proxy pal_fs! Actually we can save pal.fs.ctx
+     * and set a custom pal.fs.reattach_all only if we dispatch to orig_fs_ctx! */
+    static p2_wake_guard_t *s_guard = NULL;
+    s_guard = &guard;
+    /* Use a tiny thunk with original pal.fs.ctx untouched for open_read/close_io/detach_all */
+    /* We'll intercept via a dedicated static helper below — wait: C11 has no nested funcs,
+     * so let's instead put pal.fs.reattach_all to a file-scope thunk using a global pointer! */
+    (void)wrapped_reattach_all;
+    (void)s_guard;
+
+    wra_platform_hooks_t phooks;
+    phooks.ctx           = &guard;
+    phooks.storage_begin = p2_storage_begin;
+    phooks.storage_end   = p2_storage_end;
+
+    /* Note: pal.fs.reattach_all fails automatically whenever a detached file cannot be
+     * reopened, OR we can install our file-scope reattach interceptor! Let's install
+     * file-scope interceptor right below via global pointer. */
+    ibr_shell_cfg_t scfg;
+    ibr_shell_cfg_default(&scfg);
+    scfg.pal              = &pal;
+    scfg.cache_dir        = cache_dir;
+    scfg.enable_prerender = false;
+    ibr_shell_t *shell = NULL;
+    CHECK(ibr_shell_create(&shell, &scfg) == IKB_OK);
+
+    dual_entry_t de;
+    CHECK(dual_entry_open(&de, use_dynamic));
+    de.set_hooks(&phooks);
+
+    void *pctx = NULL;
+    CHECK(ibr_shell_add_provider(shell, de.prov, &pctx) == IKB_OK);
+    CHECK(ibr_shell_present_if_needed(shell) == IKB_OK);
+
+    /* Part A: 102 finishes materializing on disk BEFORE UI polls -> Suspend drops comp_ring ->
+     * Resume renders real content immediately with ZERO key press & ZERO re-download! */
+    CHECK(shell_select_list_item_matching(shell, de.prov, pctx, "甲书"));
+    const rd_session_t *sess = ibr_shell_reader_session(shell);
+    CHECK(sess != NULL && sess->cur.missing && sess->cur.chapter_uid == 102u);
+    CHECK(ibr_pal_posix_pending_io_count(pal_p) == 1u);
+
+    /* Materialize 102 on disk, DO NOT poll UI yet! */
+    CHECK(ibr_pal_posix_step_io(pal_p));
+    CHECK(file_exists_reg(ikc_a_102));
+
+    /* Suspend drops completion ring & closes open files */
+    ibr_event_t ev_sus = { IBR_EVT_SUSPEND, IBR_KEY_NONE, 0, 0 };
+    ibr_event_t ev_res = { IBR_EVT_RESUME,  IBR_KEY_NONE, 0, 0 };
+    CHECK(ibr_shell_handle_event(shell, &ev_sus, NULL) == IKB_OK);
+    CHECK(ibr_pal_posix_open_file_count(pal_p) == 0u);
+
+    /* Resume (offline -> 0 network!) -> MUST immediately render 102 with ZERO key presses! */
+    CHECK(ibr_shell_handle_event(shell, &ev_res, NULL) == IKB_OK);
+    sess = ibr_shell_reader_session(shell);
+    CHECK(sess != NULL && !sess->cur.missing && sess->cur.chapter_uid == 102u);
+    CHECK(sess->cur_page > 0u);
+    rd_page_info_t pinfo;
+    CHECK(rd_session_get_page_info(sess, &pinfo) == IKB_OK);
+    CHECK(target_off >= pinfo.text_offset && target_off < pinfo.text_end_offset);
+
+    /* Part B: 102 still pending (.wrz only) at wake -> AT MOST 1 fresh materialize job queued! */
+    ibr_event_t ev_back = { IBR_EVT_KEY, IBR_KEY_BACK, 0, 0 };
+    CHECK(ibr_shell_handle_event(shell, &ev_back, NULL) == IKB_OK);
+    CHECK(unlink(ikc_a_102) == 0);
+    CHECK(wr_sync_save_position(ic, "BOOK_A", 1, &pos_102) == WR_OK);
+
+    CHECK(shell_select_list_item_matching(shell, de.prov, pctx, "甲书"));
+    CHECK(ibr_shell_reader_session(shell)->cur.missing);
+    /* Drain pre-suspend job without executing? Instead suspend BEFORE stepping -> old job
+     * becomes stale (old suspend_epoch) and wake queues AT MOST 1 fresh job! */
+    CHECK(ibr_shell_handle_event(shell, &ev_sus, NULL) == IKB_OK);
+    /* Step the stale pre-suspend job while suspended -> must abort immediately */
+    CHECK(ibr_pal_posix_step_io(pal_p));
+    CHECK(!file_exists_reg(ikc_a_102));
+    CHECK(ibr_pal_posix_pending_io_count(pal_p) == 0u);
+
+    CHECK(ibr_shell_handle_event(shell, &ev_res, NULL) == IKB_OK);
+    CHECK(ibr_pal_posix_pending_io_count(pal_p) == 1u);
+    CHECK(ibr_pal_posix_step_io(pal_p));
+    CHECK(ibr_shell_poll_providers(shell) == IKB_OK);
+    sess = ibr_shell_reader_session(shell);
+    CHECK(sess != NULL && !sess->cur.missing && sess->cur.chapter_uid == 102u);
+
+    /* Part C: Corrupt 102.ikc at wake -> 0 reload loops, 0 new jobs, retryable after repair! */
+    CHECK(ibr_shell_handle_event(shell, &ev_back, NULL) == IKB_OK);
+    CHECK(unlink(ikc_a_102) == 0);
+    CHECK(wr_sync_save_position(ic, "BOOK_A", 1, &pos_102) == WR_OK);
+    CHECK(shell_select_list_item_matching(shell, de.prov, pctx, "甲书"));
+    CHECK(ibr_shell_reader_session(shell)->cur.missing);
+    CHECK(ibr_shell_handle_event(shell, &ev_sus, NULL) == IKB_OK);
+    while (ibr_pal_posix_step_io(pal_p)) {}
+    /* Corrupt 102.ikc on disk during sleep! */
+    CHECK(write_raw_file(ikc_a_102, "CORRUPT_WAKE_IKC", 16u));
+
+    ibr_shell_stats_t st_pre;
+    ibr_shell_get_stats(shell, &st_pre);
+    CHECK(ibr_shell_handle_event(shell, &ev_res, NULL) == IKB_OK);
+    CHECK(ibr_pal_posix_pending_io_count(pal_p) == 0u); /* No download/materialize loop! */
+    ibr_shell_stats_t st_post;
+    ibr_shell_get_stats(shell, &st_post);
+    CHECK(st_post.chapter_reloads_failed == st_pre.chapter_reloads_failed);
+
+    /* Repair 102.ikc on disk and trigger RETRY_RELOAD -> succeeds cleanly! */
+    CHECK(unlink(ikc_a_102) == 0);
+    CHECK(wr_raw_chapter_unpack_to_ikc(ic, &book_a, 102) == WR_OK);
+    CHECK(de.prov->on_action(pctx, WRA_ACT_RETRY_RELOAD) == IKB_OK);
+    CHECK(ibr_shell_present_if_needed(shell) == IKB_OK);
+    sess = ibr_shell_reader_session(shell);
+    CHECK(sess != NULL && !sess->cur.missing && sess->cur.chapter_uid == 102u);
+
+    CHECK(ibr_shell_remove_provider(shell, de.prov) == IKB_OK);
+    dual_entry_close(&de);
+    ibr_shell_destroy(shell);
+    wr_client_destroy(ic);
+
+    ibr_pal_mem_stats_t mst;
+    ibr_pal_posix_mem_stats(pal_p, &mst);
+    CHECK(mst.fast_live_bytes == 0u && mst.large_live_bytes == 0u);
+    CHECK(ibr_pal_posix_open_file_count(pal_p) == 0u);
+    ibr_pal_posix_destroy(pal_p);
+    rm_rf(root_dir);
+}
+
+static p2_wake_guard_t *g_reattach_guard = NULL;
+
+static ikb_err_t fail_guard_reattach_all(void *fs_ctx) {
+    if (g_reattach_guard != NULL && g_reattach_guard->fail_reattach) {
+        return IKB_ERR_IO;
+    }
+    return g_reattach_guard->orig_reattach(fs_ctx);
+}
+
+static void run_p2_failed_reattach_zero_reads_for_entry(bool use_dynamic) {
+    char root_dir[512], cache_dir[560];
+    make_temp_dir(use_dynamic ? "p2_mnt_dyn" : "p2_mnt_stat", root_dir, sizeof(root_dir));
+    snprintf(cache_dir, sizeof(cache_dir), "%s/cache", root_dir);
+    CHECK(mkdir(cache_dir, 0755) == 0);
+    CHECK(populate_offline_weread_fixture(cache_dir));
+
+    wr_hal_t ihal;
+    wr_client_t *ic = open_inspector_client(cache_dir, &ihal);
+    CHECK(ic != NULL);
+    wr_book_t book_a;
+    memset(&book_a, 0, sizeof(book_a));
+    snprintf(book_a.book_id, sizeof(book_a.book_id), "%s", "BOOK_A");
+    book_a.version = 1;
+    book_a.format  = WR_FORMAT_EPUB;
+    wr_position_t pos_102;
+    memset(&pos_102, 0, sizeof(pos_102));
+    pos_102.uid = 102; pos_102.offset = 1400u; pos_102.chapter = 2u; pos_102.chapters = 3u;
+    pos_102.page = 1u; pos_102.pages = 4u; pos_102.sequence = 5u; pos_102.updated = 1735600100LL;
+    CHECK(wr_sync_save_position(ic, "BOOK_A", 1, &pos_102) == WR_OK);
+
+    ibr_pal_posix_cfg_t pcfg;
+    ibr_pal_posix_cfg_default(&pcfg, IBR_PROFILE_S31);
+    pcfg.network_online = false;
+    pcfg.manual_io_mode = true;
+    ibr_pal_posix_t *pal_p = NULL;
+    ibr_pal_t pal;
+    CHECK(ibr_pal_posix_init(&pal_p, &pcfg, &pal) == IKB_OK);
+
+    p2_wake_guard_t guard;
+    memset(&guard, 0, sizeof(guard));
+    guard.orig_reattach = pal.fs.reattach_all;
+    guard.orig_fs_ctx   = pal.fs.ctx;
+    g_reattach_guard    = &guard;
+    pal.fs.reattach_all = fail_guard_reattach_all;
+
+    wra_platform_hooks_t phooks = { &guard, p2_storage_begin, p2_storage_end };
+
+    ibr_shell_cfg_t scfg;
+    ibr_shell_cfg_default(&scfg);
+    scfg.pal       = &pal;
+    scfg.cache_dir = cache_dir;
+    ibr_shell_t *shell = NULL;
+    CHECK(ibr_shell_create(&shell, &scfg) == IKB_OK);
+
+    dual_entry_t de;
+    CHECK(dual_entry_open(&de, use_dynamic));
+    de.set_hooks(&phooks);
+
+    void *pctx = NULL;
+    CHECK(ibr_shell_add_provider(shell, de.prov, &pctx) == IKB_OK);
+    CHECK(ibr_shell_present_if_needed(shell) == IKB_OK);
+
+    CHECK(shell_select_list_item_matching(shell, de.prov, pctx, "甲书"));
+    CHECK(ibr_pal_posix_step_io(pal_p)); /* 102.ikc materialized, not polled yet */
+
+    ibr_event_t ev_sus = { IBR_EVT_SUSPEND, IBR_KEY_NONE, 0, 0 };
+    ibr_event_t ev_res = { IBR_EVT_RESUME,  IBR_KEY_NONE, 0, 0 };
+    CHECK(ibr_shell_handle_event(shell, &ev_sus, NULL) == IKB_OK);
+
+    /* Simulate failed mount on resume -> MUST return error & perform 0 storage reads! */
+    guard.fail_reattach       = true;
+    guard.storage_begin_calls = 0u;
+    CHECK(ibr_shell_handle_event(shell, &ev_res, NULL) == IKB_ERR_IO);
+    CHECK(guard.storage_begin_calls == 0u);
+
+    /* Now mount succeeds -> resume re-checks placeholder & renders real 102 immediately! */
+    guard.fail_reattach = false;
+    CHECK(ibr_shell_handle_event(shell, &ev_res, NULL) == IKB_OK);
+    CHECK(guard.storage_begin_calls >= 1u);
+    const rd_session_t *sess = ibr_shell_reader_session(shell);
+    CHECK(sess != NULL && !sess->cur.missing && sess->cur.chapter_uid == 102u);
+
+    CHECK(ibr_shell_remove_provider(shell, de.prov) == IKB_OK);
+    dual_entry_close(&de);
+    ibr_shell_destroy(shell);
+    wr_client_destroy(ic);
+    g_reattach_guard = NULL;
+
+    ibr_pal_mem_stats_t mst;
+    ibr_pal_posix_mem_stats(pal_p, &mst);
+    CHECK(mst.fast_live_bytes == 0u && mst.large_live_bytes == 0u);
+    CHECK(ibr_pal_posix_open_file_count(pal_p) == 0u);
+    ibr_pal_posix_destroy(pal_p);
+    rm_rf(root_dir);
+}
+
+static void test_p2_wake_recheck_active_placeholder_chapter(void) {
+    run_p2_wake_recheck_for_entry(false);
+    run_p2_failed_reattach_zero_reads_for_entry(false);
+    if (g_tests_failed > 0) return;
+#ifdef WRA_PLUGIN_MODULE_PATH
+    run_p2_wake_recheck_for_entry(true);
+    run_p2_failed_reattach_zero_reads_for_entry(true);
+#endif
+}
+
+/* =========================================================================
+ * Test 10 (Plan B P2): 1,000-Chapter Batch Catalog Query & Mixed States
+ * ========================================================================= */
+static bool build_1000_chapter_ikb_only_book(const char *cache_dir) {
+    wr_hal_t ihal;
+    wr_client_t *ic = open_inspector_client(cache_dir, &ihal);
+    if (ic == NULL) return false;
+
+    wr_book_t bk;
+    memset(&bk, 0, sizeof(bk));
+    snprintf(bk.book_id, sizeof(bk.book_id), "%s", "BOOK_1K");
+    snprintf(bk.title, sizeof(bk.title), "%s", "千章整书批量查询测试");
+    snprintf(bk.author, sizeof(bk.author), "%s", "测试作者");
+    snprintf(bk.format_str, sizeof(bk.format_str), "%s", "epub");
+    bk.format       = WR_FORMAT_EPUB;
+    bk.version      = 1;
+    bk.chapter_size = 1000;
+
+    const uint32_t N = 1000u;
+    wr_chapter_t *cat = (wr_chapter_t *)calloc(N, sizeof(*cat));
+    ikb_toc_input_t *toc = (ikb_toc_input_t *)calloc(N, sizeof(*toc));
+    if (cat == NULL || toc == NULL) {
+        free(cat);
+        free(toc);
+        wr_client_destroy(ic);
+        return false;
+    }
+
+    for (uint32_t i = 0u; i < N; i++) {
+        cat[i].chapter_uid = (int32_t)(1001u + i);
+        cat[i].chapter_idx = (int32_t)(i + 1u);
+        cat[i].level       = 1;
+        snprintf(cat[i].title, sizeof(cat[i].title), "第 %u 章", (unsigned)(i + 1u));
+        toc[i].chapter_index = i;
+        toc[i].title         = cat[i].title;
+        toc[i].title_len     = (uint16_t)strlen(cat[i].title);
+        toc[i].level         = 0u;
+    }
+
+    bool ok = (wr_store_save_shelf(ic, &bk, 1u) == WR_OK)
+           && (wr_store_save_catalog(ic, &bk, cat, N) == WR_OK);
+
+    char ikb_path[640];
+    ok = ok && (wr_ikb_book_path(ic, &bk, ikb_path, sizeof(ikb_path)) == WR_OK)
+            && ensure_parent_dir_test(ikb_path);
+
+    ikb_stdio_file_t sf;
+    ikb_io_t dst_io;
+    ok = ok && (ikb_stdio_open_rw(&sf, ikb_path, true, &dst_io) == IKB_OK);
+
+    ikb_merger_t merger;
+    if (ok) {
+        ikb_book_meta_buf_t mbuf = { NULL, 0u, 0u };
+        ok = (ikb_merge_begin(&merger, &dst_io, &mbuf, NULL, toc, N, N,
+                              ikb_stdio_alloc_ptr()) == IKB_OK);
+    }
+
+    ikb_grow_io_t ch_mem;
+    ikb_io_t ch_io;
+    ikb_grow_io_init(&ch_mem, false, &ch_io);
+
+    for (uint32_t i = 0u; ok && i < N; i++) {
+        char txt[96];
+        int n = snprintf(txt, sizeof(txt), "Chapter %u UID=%u body text.",
+                         (unsigned)(i + 1u), (unsigned)(1001u + i));
+        ch_mem.size = 0u;
+        ikc_build_meta_t cm;
+        memset(&cm, 0, sizeof(cm));
+        cm.chapter_uid   = 1001u + i;
+        cm.flags         = IKC_FLAG_TEXT_VERBATIM;
+        cm.text_codec    = (uint8_t)IKB_CODEC_RAW;
+        cm.compute_utf16 = true;
+        cm.text          = txt;
+        cm.text_size     = (uint32_t)n;
+        ikc_header_t hdr;
+        if (ikc_write(&ch_io, &cm, NULL, NULL, NULL, &hdr) != IKB_OK
+            || ikb_merge_add_ikc(&merger, &ch_io, false) != IKB_OK) {
+            ok = false;
+        }
+    }
+
+    if (ok) {
+        ok = (ikb_merge_finish(&merger) == IKB_OK);
+    } else {
+        ikb_merge_abort(&merger);
+    }
+    ikb_stdio_close(&sf);
+
+    char sjson_path[640];
+    snprintf(sjson_path, sizeof(sjson_path), "%s/session.json", cache_dir);
+    const char *sjson = "{\"vid\":\"77001\",\"access_token\":\"offline_test_token\"}\n";
+    ok = ok && write_raw_file(sjson_path, sjson, strlen(sjson));
+
+    ikb_grow_io_free(&ch_mem);
+    free(toc);
+    free(cat);
+    wr_client_destroy(ic);
+    return ok;
+}
+
+static void run_p2_batch_catalog_for_entry(bool use_dynamic) {
+    /* ---- Part A: 1,000-chapter book.ikb-only single-pass batch query ---- */
+    char root_dir[512], cache_dir[560];
+    make_temp_dir(use_dynamic ? "p2_1k_dyn" : "p2_1k_stat", root_dir, sizeof(root_dir));
+    snprintf(cache_dir, sizeof(cache_dir), "%s/cache", root_dir);
+    CHECK(mkdir(cache_dir, 0755) == 0);
+    CHECK(build_1000_chapter_ikb_only_book(cache_dir));
+
+    ibr_pal_posix_cfg_t pcfg;
+    ibr_pal_posix_cfg_default(&pcfg, IBR_PROFILE_S31);
+    pcfg.network_online = false;
+    ibr_pal_posix_t *pal_p = NULL;
+    ibr_pal_t pal;
+    CHECK(ibr_pal_posix_init(&pal_p, &pcfg, &pal) == IKB_OK);
+
+    ibr_shell_cfg_t scfg;
+    ibr_shell_cfg_default(&scfg);
+    scfg.pal              = &pal;
+    scfg.cache_dir        = cache_dir;
+    scfg.enable_prerender = false;
+    ibr_shell_t *shell = NULL;
+    CHECK(ibr_shell_create(&shell, &scfg) == IKB_OK);
+
+    dual_entry_t de;
+    CHECK(dual_entry_open(&de, use_dynamic));
+    void *pctx = NULL;
+    CHECK(ibr_shell_add_provider(shell, de.prov, &pctx) == IKB_OK);
+    CHECK(ibr_shell_present_if_needed(shell) == IKB_OK);
+
+    /* Open catalog (1 book on shelf -> enters CATALOG directly) */
+    CHECK(de.prov->on_action(pctx, WRA_ACT_CACHE_MGR) == IKB_OK);
+    CHECK(ibr_shell_present_if_needed(shell) == IKB_OK);
+
+    wra_provider_stats_t wst;
+    de.get_stats(pctx, &wst);
+    CHECK(wst.catalog_batch_queries == 1u);
+    CHECK(wst.last_catalog_ikb_opens == 1u);
+    CHECK(wst.last_catalog_ikb_index_scans == 1u);
+    CHECK(wst.last_catalog_ikb_header_reads == 1u);
+    CHECK(wst.last_catalog_ikb_index_reads == 125u);
+
+    ibr_view_desc_t vd;
+    CHECK(de.prov->describe_view(pctx, &vd) == IKB_OK && vd.kind == IBR_VIEW_LIST);
+    CHECK(vd.list.item_count == 1000u);
+    CHECK(vd.list.status_text != NULL && strstr(vd.list.status_text, "就绪 1000/1000") != NULL);
+
+    /* Open chapter #500 (index 499, UID 1500) -> actual chapter open works cleanly! */
+    size_t open_before_ch = ibr_pal_posix_open_file_count(pal_p);
+    CHECK(open_before_ch == 0u); /* Catalog batch query closed book.ikb handle! */
+    CHECK(de.prov->on_select_item(pctx, 499u) == IKB_OK);
+    CHECK(ibr_shell_present_if_needed(shell) == IKB_OK);
+    const rd_session_t *sess = ibr_shell_reader_session(shell);
+    CHECK(sess != NULL && !sess->cur.missing && sess->cur.chapter_uid == 1500u);
+    CHECK(strstr(sess->cur.view.text, "UID=1500") != NULL);
+    CHECK(ibr_pal_posix_open_file_count(pal_p) >= 1u);
+    printf("    [P2-Catalog-1K %s] batch_queries=%u opens=%u scans=%u hdr_reads=%u idx_reads=%u (open_ch_handles=%zu)\n",
+           use_dynamic ? "dynamic" : "static",
+           (unsigned)wst.catalog_batch_queries,
+           (unsigned)wst.last_catalog_ikb_opens,
+           (unsigned)wst.last_catalog_ikb_index_scans,
+           (unsigned)wst.last_catalog_ikb_header_reads,
+           (unsigned)wst.last_catalog_ikb_index_reads,
+           ibr_pal_posix_open_file_count(pal_p));
+
+    /* Corrupt book.ikb CRC -> catalog refresh MUST mark all 1000 chapters as "损坏" (ready=0)! */
+    ibr_event_t ev_back = { IBR_EVT_KEY, IBR_KEY_BACK, 0, 0 };
+    CHECK(ibr_shell_handle_event(shell, &ev_back, NULL) == IKB_OK);
+
+    wr_hal_t ihal;
+    wr_client_t *ic = open_inspector_client(cache_dir, &ihal);
+    CHECK(ic != NULL);
+    wr_book_t bk1k;
+    memset(&bk1k, 0, sizeof(bk1k));
+    snprintf(bk1k.book_id, sizeof(bk1k.book_id), "%s", "BOOK_1K");
+    bk1k.version = 1;
+    bk1k.format  = WR_FORMAT_EPUB;
+    char ikb_1k[640];
+    CHECK(wr_ikb_book_path(ic, &bk1k, ikb_1k, sizeof(ikb_1k)) == WR_OK);
+    CHECK(write_raw_file(ikb_1k, "CORRUPT_IKB_HEADER_DATA", 23u));
+
+    CHECK(de.prov->on_action(pctx, WRA_ACT_CACHE_MGR) == IKB_OK);
+    CHECK(de.prov->describe_view(pctx, &vd) == IKB_OK && vd.list.item_count == 1000u);
+    CHECK(strstr(vd.list.status_text, "就绪 0/1000") != NULL);
+    ibr_list_item_t r0, r999;
+    CHECK(vd.list.get_item(pctx, 0u, &r0) && r0.badge != NULL && strcmp(r0.badge, "损坏") == 0);
+    CHECK(vd.list.get_item(pctx, 999u, &r999) && r999.badge != NULL && strcmp(r999.badge, "损坏") == 0);
+
+    CHECK(ibr_pal_posix_pending_io_count(pal_p) == 0u);
+    wr_client_destroy(ic);
+    CHECK(ibr_shell_remove_provider(shell, de.prov) == IKB_OK);
+    dual_entry_close(&de);
+    ibr_shell_destroy(shell);
+    ibr_pal_mem_stats_t mst;
+    ibr_pal_posix_mem_stats(pal_p, &mst);
+    CHECK(mst.fast_live_bytes == 0u && mst.large_live_bytes == 0u);
+    ibr_pal_posix_destroy(pal_p);
+    rm_rf(root_dir);
+
+    /* ---- Part B: Mixed-state catalog (ikc, book.ikb, 缺图, 待展开, 未缓存, 需购买, 损坏) ---- */
+    make_temp_dir(use_dynamic ? "p2_mix_dyn" : "p2_mix_stat", root_dir, sizeof(root_dir));
+    snprintf(cache_dir, sizeof(cache_dir), "%s/cache", root_dir);
+    CHECK(mkdir(cache_dir, 0755) == 0);
+    CHECK(populate_offline_weread_fixture(cache_dir));
+
+    ic = open_inspector_client(cache_dir, &ihal);
+    CHECK(ic != NULL);
+
+    /* Extend BookA catalog to 7 chapters covering ALL states:
+     *   0 (uid 101): standalone .ikc ready       -> "已就绪"
+     *   1 (uid 102): pending .wrz only           -> "待展开"
+     *   2 (uid 103): ready .ikc missing images   -> "缺图"
+     *   3 (uid 104): book.ikb slice ONLY         -> "已就绪"
+     *   4 (uid 105): uncached free               -> "未缓存"
+     *   5 (uid 106): uncached paid               -> "需购买"
+     *   6 (uid 107): corrupt .ikc                -> "损坏" */
+    wr_book_t book_a;
+    memset(&book_a, 0, sizeof(book_a));
+    snprintf(book_a.book_id, sizeof(book_a.book_id), "%s", "BOOK_A");
+    snprintf(book_a.title, sizeof(book_a.title), "%s", "甲书 · 混合状态目录");
+    snprintf(book_a.format_str, sizeof(book_a.format_str), "%s", "epub");
+    book_a.format       = WR_FORMAT_EPUB;
+    book_a.version      = 1;
+    book_a.chapter_size = 7;
+
+    wr_chapter_t mcat[7];
+    memset(mcat, 0, sizeof(mcat));
+    for (int i = 0; i < 7; i++) {
+        mcat[i].chapter_uid = 101 + i;
+        mcat[i].chapter_idx = i + 1;
+        mcat[i].level       = 1;
+        snprintf(mcat[i].title, sizeof(mcat[i].title), "混测第 %d 章", i + 1);
+    }
+    mcat[5].paid = true;
+
+    CHECK(wr_store_save_shelf(ic, &book_a, 1u) == WR_OK);
+    CHECK(wr_store_save_catalog(ic, &book_a, mcat, 7u) == WR_OK);
+
+    /* Create standalone 104.ikc, merge into book.ikb (only 104), then delete standalone 104.ikc
+     * AND delete 102's accidental unpack if any -> actually create book.ikb containing ONLY 104! */
+    const char *txt104 = "Chapter 104 embedded only inside book.ikb slice.";
+    CHECK(write_plain_ikc_for_chapter(ic, &book_a, 104, txt104, (uint32_t)strlen(txt104)));
+    /* Temporarily hide 102.wrz during merge so 102 stays WRZ-only after merge! */
+    char wrz_102[640], wrz_102_hide[660], ikc_104[640], ikc_107[640];
+    CHECK(wr_raw_chapter_path(ic, &book_a, 102, wrz_102, sizeof(wrz_102)) == WR_OK);
+    snprintf(wrz_102_hide, sizeof(wrz_102_hide), "%s/hide_102.wrz", root_dir);
+    CHECK(rename(wrz_102, wrz_102_hide) == 0);
+    CHECK(wr_book_merge_to_ikb(ic, &book_a, NULL) == WR_OK);
+    CHECK(rename(wrz_102_hide, wrz_102) == 0);
+    CHECK(wr_ikc_chapter_path(ic, &book_a, 104, ikc_104, sizeof(ikc_104)) == WR_OK);
+    CHECK(unlink(ikc_104) == 0); /* 104 now exists ONLY as book.ikb slice! */
+
+    /* Write corrupt 107.ikc */
+    CHECK(wr_ikc_chapter_path(ic, &book_a, 107, ikc_107, sizeof(ikc_107)) == WR_OK);
+    CHECK(write_raw_file(ikc_107, "BROKEN_IKC_107", 14u));
+
+    ibr_pal_posix_cfg_default(&pcfg, IBR_PROFILE_S31);
+    pcfg.network_online = false;
+    pcfg.manual_io_mode = true;
+    CHECK(ibr_pal_posix_init(&pal_p, &pcfg, &pal) == IKB_OK);
+    ibr_shell_cfg_default(&scfg);
+    scfg.pal              = &pal;
+    scfg.cache_dir        = cache_dir;
+    scfg.enable_prerender = false;
+    CHECK(ibr_shell_create(&shell, &scfg) == IKB_OK);
+    CHECK(dual_entry_open(&de, use_dynamic));
+    pctx = NULL;
+    CHECK(ibr_shell_add_provider(shell, de.prov, &pctx) == IKB_OK);
+    CHECK(ibr_shell_present_if_needed(shell) == IKB_OK);
+
+    CHECK(de.prov->on_action(pctx, WRA_ACT_CACHE_MGR) == IKB_OK);
+    CHECK(de.prov->describe_view(pctx, &vd) == IKB_OK && vd.list.item_count == 7u);
+    CHECK(strstr(vd.list.status_text, "就绪 3/7") != NULL); /* 101 + 103 + 104 */
+
+    const char *expected_badges[7] = {
+        "已就绪", "待展开", "缺图", "已就绪", "未缓存", "需购买", "损坏"
+    };
+    for (uint32_t i = 0u; i < 7u; i++) {
+        ibr_list_item_t row;
+        CHECK(vd.list.get_item(pctx, i, &row) && row.badge != NULL);
+        CHECK(strcmp(row.badge, expected_badges[i]) == 0);
+    }
+
+    /* Open 104 (book.ikb slice) -> ready! */
+    CHECK(de.prov->on_select_item(pctx, 3u) == IKB_OK);
+    CHECK(ibr_shell_present_if_needed(shell) == IKB_OK);
+    sess = ibr_shell_reader_session(shell);
+    CHECK(sess != NULL && !sess->cur.missing && sess->cur.chapter_uid == 104u);
+    drain_manual_io_and_poll(pal_p, shell, 4);
+
+    /* Open 103 (缺图) -> ready with IKC_FLAG_HAS_MISSING_IMAGES! */
+    CHECK(de.prov->on_action(pctx, WRA_ACT_TOC) == IKB_OK);
+    CHECK(ibr_shell_present_if_needed(shell) == IKB_OK);
+    CHECK(de.prov->on_select_item(pctx, 2u) == IKB_OK);
+    CHECK(ibr_shell_present_if_needed(shell) == IKB_OK);
+    sess = ibr_shell_reader_session(shell);
+    CHECK(sess != NULL && !sess->cur.missing && sess->cur.chapter_uid == 103u);
+    CHECK((sess->cur.view.flags & IKC_FLAG_HAS_MISSING_IMAGES) != 0u);
+
+    /* Open 105 (未缓存) -> placeholder (missing == true)! */
+    CHECK(de.prov->on_action(pctx, WRA_ACT_TOC) == IKB_OK);
+    CHECK(ibr_shell_present_if_needed(shell) == IKB_OK);
+    CHECK(de.prov->on_select_item(pctx, 4u) == IKB_OK);
+    CHECK(ibr_shell_present_if_needed(shell) == IKB_OK);
+    CHECK(ibr_shell_reader_session(shell)->cur.missing
+          && ibr_shell_reader_session(shell)->cur.chapter_uid == 105u);
+    drain_manual_io_and_poll(pal_p, shell, 4);
+
+    /* Open 107 (损坏) -> fails with format error and queues 0 background jobs! */
+    CHECK(de.prov->on_action(pctx, WRA_ACT_TOC) == IKB_OK);
+    CHECK(ibr_shell_present_if_needed(shell) == IKB_OK);
+    CHECK(de.prov->on_select_item(pctx, 6u) == IKB_OK);
+    CHECK(ibr_shell_present_if_needed(shell) == IKB_OK);
+    CHECK(ibr_pal_posix_pending_io_count(pal_p) == 0u);
+
+    /* Return to catalog, open 102 (待展开) -> materialize -> return to catalog -> 4/7 ready! */
+    CHECK(de.prov->on_action(pctx, WRA_ACT_TOC) == IKB_OK);
+    CHECK(ibr_shell_present_if_needed(shell) == IKB_OK);
+    CHECK(de.prov->on_select_item(pctx, 1u) == IKB_OK);
+    CHECK(ibr_shell_present_if_needed(shell) == IKB_OK);
+    CHECK(ibr_shell_reader_session(shell)->cur.missing);
+    drain_manual_io_and_poll(pal_p, shell, 4);
+    CHECK(!ibr_shell_reader_session(shell)->cur.missing);
+
+    CHECK(de.prov->on_action(pctx, WRA_ACT_TOC) == IKB_OK);
+    CHECK(de.prov->describe_view(pctx, &vd) == IKB_OK);
+    CHECK(strstr(vd.list.status_text, "就绪 4/7") != NULL);
+    ibr_list_item_t row1;
+    CHECK(vd.list.get_item(pctx, 1u, &row1) && strcmp(row1.badge, "已就绪") == 0);
+
+    /* Remove corrupt 107.ikc -> merge -> verify badges & re-entered catalog count (4/7)! */
+    CHECK(unlink(ikc_107) == 0);
+    CHECK(de.prov->on_action(pctx, WRA_ACT_MERGE_IKB) == IKB_OK);
+    CHECK(de.prov->describe_view(pctx, &vd) == IKB_OK);
+    CHECK(strstr(vd.list.status_text, "book.ikb") != NULL);
+    const char *after_merge_badges[7] = {
+        "已就绪", "已就绪", "缺图", "已就绪", "未缓存", "需购买", "未缓存"
+    };
+    for (uint32_t i = 0u; i < 7u; i++) {
+        ibr_list_item_t row;
+        CHECK(vd.list.get_item(pctx, i, &row) && row.badge != NULL);
+        CHECK(strcmp(row.badge, after_merge_badges[i]) == 0);
+    }
+    CHECK(de.prov->on_back(pctx));
+    CHECK(de.prov->on_action(pctx, WRA_ACT_CACHE_MGR) == IKB_OK);
+    CHECK(de.prov->describe_view(pctx, &vd) == IKB_OK);
+    CHECK(strstr(vd.list.status_text, "就绪 4/7") != NULL);
+
+    /* Delete cache -> badges & re-entered catalog consistent with disk (0/7)! */
+    CHECK(de.prov->on_action(pctx, WRA_ACT_DELETE_CACHE) == IKB_OK);
+    CHECK(de.prov->describe_view(pctx, &vd) == IKB_OK);
+    for (uint32_t i = 0u; i < 7u; i++) {
+        ibr_list_item_t row;
+        CHECK(vd.list.get_item(pctx, i, &row) && row.badge != NULL);
+        CHECK(strcmp(row.badge, (i == 5u) ? "需购买" : "未缓存") == 0);
+    }
+    CHECK(de.prov->on_back(pctx));
+    CHECK(de.prov->on_action(pctx, WRA_ACT_CACHE_MGR) == IKB_OK);
+    CHECK(de.prov->describe_view(pctx, &vd) == IKB_OK);
+    CHECK(strstr(vd.list.status_text, "就绪 0/7") != NULL);
+
+    CHECK(ibr_pal_posix_pending_io_count(pal_p) == 0u);
+    wr_client_destroy(ic);
+    CHECK(ibr_shell_remove_provider(shell, de.prov) == IKB_OK);
+    dual_entry_close(&de);
+    ibr_shell_destroy(shell);
+    ibr_pal_posix_mem_stats(pal_p, &mst);
+    CHECK(mst.fast_live_bytes == 0u && mst.large_live_bytes == 0u);
+    CHECK(ibr_pal_posix_open_file_count(pal_p) == 0u);
+    ibr_pal_posix_destroy(pal_p);
+    rm_rf(root_dir);
+}
+
+static void test_p2_thousand_chapter_batch_catalog_and_mixed_states(void) {
+    run_p2_batch_catalog_for_entry(false);
+    if (g_tests_failed > 0) return;
+#ifdef WRA_PLUGIN_MODULE_PATH
+    run_p2_batch_catalog_for_entry(true);
+#endif
+}
+
+/* =========================================================================
+ * Test 11 (QA Regressions):
+ *   11A) First user page turn after pending .wrz cloud resume AND after
+ *        WRA_ACT_CONFLICT_USE_CLOUD onto unmaterialized .wrz
+ *   11B) WRA_JOB_REPAIR_IMAGES completing BEFORE WRA_JOB_FETCH_CLOUD_PROGRESS
+ *        + WRA_ACT_MERGE_IKB + WRA_ACT_RETRY_RELOAD (no spurious .wrq,
+ *        user_navigated stays false, cloud 600 resume still lands!)
+ *   11C) Platform storage_begin() == false fail-closed guard during wra_init
+ *        and WRA_ACT_LOGOUT + strict non-nesting SdAccessTransaction check
+ * ========================================================================= */
+typedef struct {
+    void (*fn)(void *arg);
+    void *arg;
+} reorder_io_job_t;
+
+typedef struct {
+    ibr_pal_task_t   orig;
+    reorder_io_job_t jobs[8];
+    int              count;
+    bool             capture;
+} reorder_io_ctx_t;
+
+static ikb_err_t reorder_submit_io(void *ctx, ibr_job_fn fn, void *arg) {
+    reorder_io_ctx_t *rc = (reorder_io_ctx_t *)ctx;
+    if (rc->capture && rc->count < 8) {
+        rc->jobs[rc->count].fn  = fn;
+        rc->jobs[rc->count].arg = arg;
+        rc->count++;
+        return IKB_OK;
+    }
+    return rc->orig.submit_io(rc->orig.ctx, fn, arg);
+}
+
+static ikb_err_t reorder_submit_prerender(void *ctx, ibr_job_fn fn, void *arg) {
+    reorder_io_ctx_t *rc = (reorder_io_ctx_t *)ctx;
+    return rc->orig.submit_prerender(rc->orig.ctx, fn, arg);
+}
+
+static void reorder_wait_prerender(void *ctx) {
+    reorder_io_ctx_t *rc = (reorder_io_ctx_t *)ctx;
+    if (rc->orig.wait_prerender != NULL) {
+        rc->orig.wait_prerender(rc->orig.ctx);
+    }
+}
+
+static void reorder_wait_idle(void *ctx) {
+    reorder_io_ctx_t *rc = (reorder_io_ctx_t *)ctx;
+    if (rc->orig.wait_idle != NULL) {
+        rc->orig.wait_idle(rc->orig.ctx);
+    }
+}
+
+static uint64_t reorder_clock_us(void *ctx) {
+    reorder_io_ctx_t *rc = (reorder_io_ctx_t *)ctx;
+    return rc->orig.clock_us(rc->orig.ctx);
+}
+
+static void run_qa_11a_pending_wrz_first_turn(bool use_dynamic) {
+    char root_dir[512], cache_dir[560];
+    make_temp_dir(use_dynamic ? "qa11a_dyn" : "qa11a_stat", root_dir, sizeof(root_dir));
+    snprintf(cache_dir, sizeof(cache_dir), "%s/cache", root_dir);
+    CHECK(mkdir(cache_dir, 0755) == 0);
+    CHECK(populate_offline_weread_fixture(cache_dir));
+
+    wr_hal_t ihal;
+    wr_client_t *ic = open_inspector_client(cache_dir, &ihal);
+    CHECK(ic != NULL);
+
+    wr_book_t book_a;
+    memset(&book_a, 0, sizeof(book_a));
+    snprintf(book_a.book_id, sizeof(book_a.book_id), "%s", "BOOK_A");
+    book_a.version = 1;
+    book_a.format  = WR_FORMAT_EPUB;
+    delete_book_progress_files(ic, "BOOK_A", 1);
+
+    /* Ensure 102 is strictly unmaterialized (.wrz only, no 102.ikc) */
+    char ikc_102[640];
+    CHECK(wr_ikc_chapter_path(ic, &book_a, 102, ikc_102, sizeof(ikc_102)) == WR_OK);
+    (void)unlink(ikc_102);
+
+    p1_sync_mock_t st;
+    memset(&st, 0, sizeof(st));
+    pthread_mutex_init(&st.mu, NULL);
+    st.present        = true;
+    st.chapter_uid    = 102;
+    st.chapter_idx    = 2;
+    st.chapter_offset = 600;
+    st.percent        = 45;
+    st.updated        = 1800000500LL;
+    g_p1_sync = &st;
+
+    ibr_pal_posix_cfg_t pcfg;
+    ibr_pal_posix_cfg_default(&pcfg, IBR_PROFILE_S31);
+    pcfg.network_online = true;
+    pcfg.manual_io_mode = false;
+    ibr_pal_posix_t *pal_p = NULL;
+    ibr_pal_t pal;
+    CHECK(ibr_pal_posix_init(&pal_p, &pcfg, &pal) == IKB_OK);
+
+    ibr_shell_cfg_t scfg;
+    ibr_shell_cfg_default(&scfg);
+    scfg.pal              = &pal;
+    scfg.cache_dir        = cache_dir;
+    scfg.enable_prerender = false;
+    ibr_shell_t *shell = NULL;
+    CHECK(ibr_shell_create(&shell, &scfg) == IKB_OK);
+
+    dual_entry_t de;
+    CHECK(dual_entry_open(&de, use_dynamic));
+    de.set_http(&k_p1_sync_http);
+
+    void *pctx = NULL;
+    CHECK(ibr_shell_add_provider(shell, de.prov, &pctx) == IKB_OK);
+    CHECK(ibr_shell_present_if_needed(shell) == IKB_OK);
+
+    /* ---- Part 1: Pending .wrz cloud resume (102 @ 600) -> materialize -> 1st turn ---- */
+    CHECK(shell_select_list_item_matching(shell, de.prov, pctx, "甲书"));
+    /* Step 1: FETCH_CLOUD_PROGRESS finishes -> opens pending 102.wrz -> queues MATERIALIZE */
+    pal.task.wait_idle(pal.task.ctx);
+    CHECK(ibr_shell_poll_providers(shell) == IKB_OK);
+    /* Step 2: MATERIALIZE finishes -> notify_chapter_ready_at(102, u8_600) */
+    pal.task.wait_idle(pal.task.ctx);
+    CHECK(ibr_shell_poll_providers(shell) == IKB_OK);
+
+    const rd_session_t *sess = ibr_shell_reader_session(shell);
+    CHECK(sess != NULL && !sess->cur.missing && sess->cur.chapter_uid == 102u);
+
+    uint32_t expected_u8 = 0u;
+    CHECK(wr_ikb_chapter_utf16_to_utf8(ic, &book_a, 102, 600, &expected_u8) == WR_OK);
+    CHECK(expected_u8 > 0u);
+    rd_page_info_t pinfo;
+    CHECK(rd_session_get_page_info(sess, &pinfo) == IKB_OK);
+    CHECK(expected_u8 >= pinfo.text_offset && expected_u8 < pinfo.text_end_offset);
+
+    wr_sync_record_t rec;
+    CHECK(wr_sync_load_record(ic, "BOOK_A", 1, &rec) == WR_OK);
+    CHECK(rec.known && !rec.pending && !rec.blocked);
+    CHECK(rec.base.chapter_uid == 102 && rec.base.chapter_offset == 600);
+
+    /* VERY FIRST user page turn MUST NOT be swallowed! */
+    ibr_event_t ev_next = { IBR_EVT_KEY, IBR_KEY_NEXT, 0, 0 };
+    CHECK(ibr_shell_handle_event(shell, &ev_next, NULL) == IKB_OK);
+    CHECK(wr_sync_load_record(ic, "BOOK_A", 1, &rec) == WR_OK);
+    CHECK(rec.pending && !rec.blocked && rec.known);
+    CHECK(rec.local.uid == 102 && rec.units > 600);
+    int32_t first_turn_u16 = rec.units;
+
+    CHECK(de.prov->on_action(pctx, WRA_ACT_SYNC_CLOUD) == IKB_OK);
+    pal.task.wait_idle(pal.task.ctx);
+    CHECK(ibr_shell_poll_providers(shell) == IKB_OK);
+    CHECK(st.post_count == 1 && st.last_post_offset == first_turn_u16);
+    CHECK(wr_sync_load_record(ic, "BOOK_A", 1, &rec) == WR_OK);
+    CHECK(!rec.pending && !rec.blocked && rec.base.chapter_offset == first_turn_u16);
+
+    /* ---- Part 2: WRA_ACT_CONFLICT_USE_CLOUD onto unmaterialized 102.wrz -> 1st turn ---- */
+    ibr_event_t ev_back = { IBR_EVT_KEY, IBR_KEY_BACK, 0, 0 };
+    CHECK(ibr_shell_handle_event(shell, &ev_back, NULL) == IKB_OK);
+    pal.task.wait_idle(pal.task.ctx);
+    CHECK(ibr_shell_poll_providers(shell) == IKB_OK);
+
+    /* Reset: delete 102.ikc (back to .wrz only!) and start clean at 101 @ 0 */
+    CHECK(unlink(ikc_102) == 0);
+    delete_book_progress_files(ic, "BOOK_A", 1);
+    pthread_mutex_lock(&st.mu);
+    st.present        = true;
+    st.chapter_uid    = 101;
+    st.chapter_idx    = 1;
+    st.chapter_offset = 0;
+    st.updated        = 1800001000LL;
+    st.post_count     = 0;
+    pthread_mutex_unlock(&st.mu);
+
+    CHECK(shell_select_list_item_matching(shell, de.prov, pctx, "甲书"));
+    pal.task.wait_idle(pal.task.ctx);
+    CHECK(ibr_shell_poll_providers(shell) == IKB_OK);
+    CHECK(ibr_shell_handle_event(shell, &ev_next, NULL) == IKB_OK); /* local 101 moved forward */
+
+    /* Another device jumps remote to unmaterialized 102 @ 600 */
+    pthread_mutex_lock(&st.mu);
+    st.chapter_uid    = 102;
+    st.chapter_idx    = 2;
+    st.chapter_offset = 600;
+    st.updated        = 1800002000LL;
+    pthread_mutex_unlock(&st.mu);
+
+    CHECK(de.prov->on_action(pctx, WRA_ACT_SYNC_CLOUD) == IKB_OK);
+    pal.task.wait_idle(pal.task.ctx);
+    CHECK(ibr_shell_poll_providers(shell) == IKB_OK);
+    CHECK(st.post_count == 0);
+    CHECK(ibr_shell_active_view_kind(shell) == IBR_VIEW_MODAL);
+
+    /* Choose USE_CLOUD -> opens unmaterialized 102.wrz -> materializes -> lands @ 600 */
+    CHECK(de.prov->on_action(pctx, WRA_ACT_CONFLICT_USE_CLOUD) == IKB_OK);
+    CHECK(ibr_shell_present_if_needed(shell) == IKB_OK);
+    pal.task.wait_idle(pal.task.ctx);
+    CHECK(ibr_shell_poll_providers(shell) == IKB_OK);
+
+    sess = ibr_shell_reader_session(shell);
+    CHECK(sess != NULL && !sess->cur.missing && sess->cur.chapter_uid == 102u);
+    CHECK(rd_session_get_page_info(sess, &pinfo) == IKB_OK);
+    CHECK(expected_u8 >= pinfo.text_offset && expected_u8 < pinfo.text_end_offset);
+
+    CHECK(wr_sync_load_record(ic, "BOOK_A", 1, &rec) == WR_OK);
+    CHECK(rec.known && !rec.pending && !rec.blocked);
+    CHECK(rec.base.chapter_uid == 102 && rec.base.chapter_offset == 600);
+
+    /* VERY FIRST user page turn after USE_CLOUD on unmaterialized .wrz MUST NOT be swallowed! */
+    CHECK(ibr_shell_handle_event(shell, &ev_next, NULL) == IKB_OK);
+    CHECK(wr_sync_load_record(ic, "BOOK_A", 1, &rec) == WR_OK);
+    CHECK(rec.pending && !rec.blocked && rec.known);
+    CHECK(rec.local.uid == 102 && rec.units > 600);
+    int32_t second_turn_u16 = rec.units;
+
+    CHECK(de.prov->on_action(pctx, WRA_ACT_SYNC_CLOUD) == IKB_OK);
+    pal.task.wait_idle(pal.task.ctx);
+    CHECK(ibr_shell_poll_providers(shell) == IKB_OK);
+    CHECK(st.post_count == 1 && st.last_post_offset == second_turn_u16);
+
+    CHECK(ibr_shell_remove_provider(shell, de.prov) == IKB_OK);
+    dual_entry_close(&de);
+    ibr_shell_destroy(shell);
+    wr_client_destroy(ic);
+    g_p1_sync = NULL;
+    pthread_mutex_destroy(&st.mu);
+
+    ibr_pal_mem_stats_t mst;
+    ibr_pal_posix_mem_stats(pal_p, &mst);
+    CHECK(mst.fast_live_bytes == 0u && mst.large_live_bytes == 0u);
+    CHECK(ibr_pal_posix_open_file_count(pal_p) == 0u);
+    ibr_pal_posix_destroy(pal_p);
+    rm_rf(root_dir);
+}
+
+static void run_qa_11b_repair_before_cloud_progress(bool use_dynamic) {
+    char root_dir[512], cache_dir[560];
+    make_temp_dir(use_dynamic ? "qa11b_dyn" : "qa11b_stat", root_dir, sizeof(root_dir));
+    snprintf(cache_dir, sizeof(cache_dir), "%s/cache", root_dir);
+    CHECK(mkdir(cache_dir, 0755) == 0);
+    CHECK(populate_offline_weread_fixture(cache_dir));
+
+    wr_hal_t ihal;
+    wr_client_t *ic = open_inspector_client(cache_dir, &ihal);
+    CHECK(ic != NULL);
+
+    /* Make BookA start at chapter 103 (which has IKC_FLAG_HAS_MISSING_IMAGES and
+     * warmed image in cache/img/) with ZERO .wrp / .wrq! */
+    wr_book_t book_a;
+    memset(&book_a, 0, sizeof(book_a));
+    snprintf(book_a.book_id, sizeof(book_a.book_id), "%s", "BOOK_A");
+    snprintf(book_a.title, sizeof(book_a.title), "%s", "甲书 · 缺图先于云进度测试");
+    snprintf(book_a.format_str, sizeof(book_a.format_str), "%s", "epub");
+    book_a.format       = WR_FORMAT_EPUB;
+    book_a.version      = 1;
+    book_a.chapter_size = 3;
+
+    wr_chapter_t cat_a[3];
+    memset(cat_a, 0, sizeof(cat_a));
+    cat_a[0].chapter_uid = 103; cat_a[0].chapter_idx = 1; cat_a[0].level = 1;
+    snprintf(cat_a[0].title, sizeof(cat_a[0].title), "%s", "第一章 缺图章103");
+    cat_a[1].chapter_uid = 101; cat_a[1].chapter_idx = 2; cat_a[1].level = 1;
+    snprintf(cat_a[1].title, sizeof(cat_a[1].title), "%s", "第二章 就绪章101");
+    cat_a[2].chapter_uid = 102; cat_a[2].chapter_idx = 3; cat_a[2].level = 1;
+    snprintf(cat_a[2].title, sizeof(cat_a[2].title), "%s", "第三章 待展开102");
+    CHECK(wr_store_save_shelf(ic, &book_a, 1u) == WR_OK);
+    CHECK(wr_store_save_catalog(ic, &book_a, cat_a, 3u) == WR_OK);
+    delete_book_progress_files(ic, "BOOK_A", 1);
+
+    p1_sync_mock_t st;
+    memset(&st, 0, sizeof(st));
+    pthread_mutex_init(&st.mu, NULL);
+    st.present        = true;
+    st.chapter_uid    = 103;
+    st.chapter_idx    = 1;
+    st.chapter_offset = 600;
+    st.percent        = 30;
+    st.updated        = 1800003000LL;
+    g_p1_sync = &st;
+
+    ibr_pal_posix_cfg_t pcfg;
+    ibr_pal_posix_cfg_default(&pcfg, IBR_PROFILE_S31);
+    pcfg.network_online = true;
+    pcfg.manual_io_mode = true;
+    ibr_pal_posix_t *pal_p = NULL;
+    ibr_pal_t pal;
+    CHECK(ibr_pal_posix_init(&pal_p, &pcfg, &pal) == IKB_OK);
+
+    /* Intercept submit_io so we deterministically run WRA_JOB_REPAIR_IMAGES
+     * BEFORE WRA_JOB_FETCH_CLOUD_PROGRESS! */
+    reorder_io_ctx_t rctx;
+    memset(&rctx, 0, sizeof(rctx));
+    rctx.orig                 = pal.task;
+    rctx.capture              = true;
+    pal.task.ctx              = &rctx;
+    pal.task.submit_io        = reorder_submit_io;
+    pal.task.submit_prerender = reorder_submit_prerender;
+    pal.task.wait_prerender   = reorder_wait_prerender;
+    pal.task.wait_idle        = reorder_wait_idle;
+    pal.task.clock_us         = reorder_clock_us;
+
+    ibr_shell_cfg_t scfg;
+    ibr_shell_cfg_default(&scfg);
+    scfg.pal              = &pal;
+    scfg.cache_dir        = cache_dir;
+    scfg.enable_prerender = false;
+    ibr_shell_t *shell = NULL;
+    CHECK(ibr_shell_create(&shell, &scfg) == IKB_OK);
+
+    dual_entry_t de;
+    CHECK(dual_entry_open(&de, use_dynamic));
+    de.set_http(&k_p1_sync_http);
+
+    void *pctx = NULL;
+    CHECK(ibr_shell_add_provider(shell, de.prov, &pctx) == IKB_OK);
+    CHECK(ibr_shell_present_if_needed(shell) == IKB_OK);
+
+    /* Open BookA -> opens 103 with IKC_FLAG_HAS_MISSING_IMAGES and captures 2 jobs:
+     *   rctx.jobs[0] = WRA_JOB_FETCH_CLOUD_PROGRESS
+     *   rctx.jobs[1] = WRA_JOB_REPAIR_IMAGES */
+    CHECK(shell_select_list_item_matching(shell, de.prov, pctx, "甲书"));
+    const rd_session_t *sess = ibr_shell_reader_session(shell);
+    CHECK(sess != NULL && !sess->cur.missing && sess->cur.chapter_uid == 103u);
+    CHECK((sess->cur.view.flags & IKC_FLAG_HAS_MISSING_IMAGES) != 0u);
+    CHECK(rctx.count == 2);
+
+    /* Execute jobs[1] (WRA_JOB_REPAIR_IMAGES) FIRST, then poll! */
+    rctx.capture = false;
+    rctx.jobs[1].fn(rctx.jobs[1].arg);
+    CHECK(ibr_shell_poll_providers(shell) == IKB_OK);
+
+    /* Chapter 103 is repaired & reloaded, ZERO spurious .wrq written! */
+    sess = ibr_shell_reader_session(shell);
+    CHECK(sess != NULL && !sess->cur.missing && sess->cur.chapter_uid == 103u);
+    CHECK((sess->cur.view.flags & IKC_FLAG_HAS_MISSING_IMAGES) == 0u);
+    wr_sync_record_t rec;
+    CHECK(wr_sync_load_record(ic, "BOOK_A", 1, &rec) != WR_OK);
+
+    /* Now execute jobs[0] (WRA_JOB_FETCH_CLOUD_PROGRESS @ 600), then poll! */
+    rctx.jobs[0].fn(rctx.jobs[0].arg);
+    CHECK(ibr_shell_poll_providers(shell) == IKB_OK);
+
+    /* user_navigated stayed false -> cloud offset 600 MUST be adopted & jumped to! */
+    CHECK(wr_sync_load_record(ic, "BOOK_A", 1, &rec) == WR_OK);
+    CHECK(rec.known && !rec.pending && !rec.blocked);
+    CHECK(rec.base.chapter_uid == 103 && rec.base.chapter_offset == 600);
+
+    uint32_t expected_u8 = 0u;
+    CHECK(wr_ikb_chapter_utf16_to_utf8(ic, &book_a, 103, 600, &expected_u8) == WR_OK);
+    CHECK(expected_u8 > 0u);
+    rd_page_info_t pinfo;
+    CHECK(rd_session_get_page_info(sess, &pinfo) == IKB_OK);
+    CHECK(expected_u8 >= pinfo.text_offset && expected_u8 < pinfo.text_end_offset);
+
+    /* WRA_ACT_MERGE_IKB and WRA_ACT_RETRY_RELOAD must ALSO NOT dirty .wrq! */
+    CHECK(de.prov->on_action(pctx, WRA_ACT_MERGE_IKB) == IKB_OK);
+    CHECK(wr_sync_load_record(ic, "BOOK_A", 1, &rec) == WR_OK);
+    CHECK(!rec.pending && !rec.blocked && rec.base.chapter_offset == 600);
+
+    CHECK(de.prov->on_action(pctx, WRA_ACT_RETRY_RELOAD) == IKB_OK);
+    CHECK(wr_sync_load_record(ic, "BOOK_A", 1, &rec) == WR_OK);
+    CHECK(!rec.pending && !rec.blocked && rec.base.chapter_offset == 600);
+
+    /* Subsequent real user turn MUST still update .wrq cleanly! */
+    ibr_event_t ev_next = { IBR_EVT_KEY, IBR_KEY_NEXT, 0, 0 };
+    CHECK(ibr_shell_handle_event(shell, &ev_next, NULL) == IKB_OK);
+    CHECK(wr_sync_load_record(ic, "BOOK_A", 1, &rec) == WR_OK);
+    CHECK(rec.pending && !rec.blocked && rec.units > 600);
+
+    /* Exit reader and drain manual IO queue before removing/unloading plugin */
+    ibr_event_t ev_back = { IBR_EVT_KEY, IBR_KEY_BACK, 0, 0 };
+    CHECK(ibr_shell_handle_event(shell, &ev_back, NULL) == IKB_OK);
+    drain_manual_io_and_poll(pal_p, shell, 8);
+    CHECK(ibr_pal_posix_pending_io_count(pal_p) == 0u);
+
+    CHECK(ibr_shell_remove_provider(shell, de.prov) == IKB_OK);
+    dual_entry_close(&de);
+    ibr_shell_destroy(shell);
+    wr_client_destroy(ic);
+    g_p1_sync = NULL;
+    pthread_mutex_destroy(&st.mu);
+
+    ibr_pal_mem_stats_t mst;
+    ibr_pal_posix_mem_stats(pal_p, &mst);
+    CHECK(mst.fast_live_bytes == 0u && mst.large_live_bytes == 0u);
+    CHECK(ibr_pal_posix_open_file_count(pal_p) == 0u);
+    ibr_pal_posix_destroy(pal_p);
+    rm_rf(root_dir);
+}
+
+typedef struct {
+    bool     allow_storage;
+    int      active_depth;
+    uint32_t begin_calls;
+    uint32_t begin_denied;
+    uint32_t end_calls;
+    uint32_t nested_violations;
+    uint32_t end_without_begin;
+} qa_storage_hook_t;
+
+static bool qa_storage_begin(void *raw, void **out_token) {
+    qa_storage_hook_t *st = (qa_storage_hook_t *)raw;
+    *out_token = NULL;
+    st->begin_calls++;
+    if (st->active_depth > 0) {
+        st->nested_violations++;
+        return false;
+    }
+    if (!st->allow_storage) {
+        st->begin_denied++;
+        return false;
+    }
+    st->active_depth++;
+    *out_token = (void *)(uintptr_t)0x51A6u;
+    return true;
+}
+
+static void qa_storage_end(void *raw, void *token) {
+    qa_storage_hook_t *st = (qa_storage_hook_t *)raw;
+    st->end_calls++;
+    if (token != (void *)(uintptr_t)0x51A6u || st->active_depth <= 0) {
+        st->end_without_begin++;
+        return;
+    }
+    st->active_depth--;
+}
+
+static void run_qa_11c_storage_hooks_fail_closed(bool use_dynamic) {
+    char root_dir[512], cache_dir[560];
+    make_temp_dir(use_dynamic ? "qa11c_dyn" : "qa11c_stat", root_dir, sizeof(root_dir));
+    snprintf(cache_dir, sizeof(cache_dir), "%s/cache", root_dir);
+    CHECK(mkdir(cache_dir, 0755) == 0);
+    CHECK(populate_offline_weread_fixture(cache_dir));
+
+    /* Also pre-create session.kv and account .vid marker on disk */
+    char kv_path[640], kv_tmp_path[660], sjson_path[640], acc_dir[640], vid_path[660];
+    snprintf(kv_path, sizeof(kv_path), "%s/session.kv", cache_dir);
+    snprintf(kv_tmp_path, sizeof(kv_tmp_path), "%s/session.kv.tmp", cache_dir);
+    snprintf(sjson_path, sizeof(sjson_path), "%s/session.json", cache_dir);
+
+    const char *kv_orig = "vid=77001\naccess_token=offline_test_token\n";
+    CHECK(write_raw_file(kv_path, kv_orig, strlen(kv_orig)));
+
+    wr_hal_t ihal;
+    wr_client_t *ic = open_inspector_client(cache_dir, &ihal);
+    CHECK(ic != NULL);
+    CHECK(wr_store_account_dir(ic, acc_dir, sizeof(acc_dir)) == WR_OK);
+    snprintf(vid_path, sizeof(vid_path), "%s/.vid", acc_dir);
+    CHECK(write_raw_file(vid_path, "77001\n", 6u));
+    wr_client_destroy(ic);
+
+    ibr_pal_posix_cfg_t pcfg;
+    ibr_pal_posix_cfg_default(&pcfg, IBR_PROFILE_S31);
+    pcfg.network_online = false;
+    ibr_pal_posix_t *pal_p = NULL;
+    ibr_pal_t pal;
+    CHECK(ibr_pal_posix_init(&pal_p, &pcfg, &pal) == IKB_OK);
+
+    ibr_shell_cfg_t scfg;
+    ibr_shell_cfg_default(&scfg);
+    scfg.pal              = &pal;
+    scfg.cache_dir        = cache_dir;
+    scfg.enable_prerender = false;
+    ibr_shell_t *shell = NULL;
+    CHECK(ibr_shell_create(&shell, &scfg) == IKB_OK);
+
+    qa_storage_hook_t sh;
+    memset(&sh, 0, sizeof(sh));
+    wra_platform_hooks_t hooks = { &sh, qa_storage_begin, qa_storage_end };
+
+    dual_entry_t de;
+    CHECK(dual_entry_open(&de, use_dynamic));
+    de.set_hooks(&hooks);
+
+    /* ---- Part 1: storage_begin() == false during wra_init -> 0 disk reads/writes ---- */
+    sh.allow_storage = false;
+    void *pctx = NULL;
+    CHECK(ibr_shell_add_provider(shell, de.prov, &pctx) == IKB_OK);
+    CHECK(ibr_shell_present_if_needed(shell) == IKB_OK);
+    CHECK(sh.begin_denied >= 1u);
+    CHECK(sh.end_calls == 0u);
+    CHECK(sh.nested_violations == 0u && sh.end_without_begin == 0u);
+    CHECK(ibr_shell_active_view_kind(shell) == IBR_VIEW_MODAL);
+
+    /* Verify session.kv, session.json, .vid untouched and no .tmp created */
+    size_t klen = 0u;
+    uint8_t *kbuf = read_raw_file(kv_path, &klen);
+    CHECK(kbuf != NULL && klen == strlen(kv_orig) && memcmp(kbuf, kv_orig, klen) == 0);
+    free(kbuf);
+    struct stat st_chk;
+    CHECK(stat(kv_tmp_path, &st_chk) != 0);
+    CHECK(stat(sjson_path, &st_chk) == 0);
+    CHECK(stat(vid_path, &st_chk) == 0);
+    CHECK(ibr_shell_remove_provider(shell, de.prov) == IKB_OK);
+
+    /* ---- Part 2: Normal init (allow_storage=true, 0 nested violations!) ---- */
+    sh.allow_storage = true;
+    pctx = NULL;
+    CHECK(ibr_shell_add_provider(shell, de.prov, &pctx) == IKB_OK);
+    CHECK(ibr_shell_present_if_needed(shell) == IKB_OK);
+    CHECK(sh.nested_violations == 0u && sh.end_without_begin == 0u && sh.active_depth == 0);
+    CHECK(ibr_shell_active_view_kind(shell) == IBR_VIEW_LIST);
+
+    /* Re-read kv_path exact bytes before denied logout */
+    size_t kv_before_len = 0u;
+    uint8_t *kv_before = read_raw_file(kv_path, &kv_before_len);
+    CHECK(kv_before != NULL && kv_before_len > 0u);
+
+    /* ---- Part 3: storage_begin() == false during WRA_ACT_LOGOUT -> 0 disk deletes! ---- */
+    sh.allow_storage = false;
+    uint32_t denied_before = sh.begin_denied;
+    uint32_t ends_before   = sh.end_calls;
+    CHECK(de.prov->on_action(pctx, WRA_ACT_LOGOUT) == IKB_OK);
+    CHECK(ibr_shell_present_if_needed(shell) == IKB_OK);
+    CHECK(sh.begin_denied > denied_before);
+    CHECK(sh.end_calls == ends_before);
+    CHECK(sh.nested_violations == 0u && sh.end_without_begin == 0u && sh.active_depth == 0);
+    /* In-memory logout completed cleanly -> auth modal shown */
+    CHECK(ibr_shell_active_view_kind(shell) == IBR_VIEW_MODAL);
+
+    /* Disk files MUST still exist with identical contents! */
+    size_t kv_after_len = 0u;
+    uint8_t *kv_after = read_raw_file(kv_path, &kv_after_len);
+    CHECK(kv_after != NULL && kv_after_len == kv_before_len
+          && memcmp(kv_after, kv_before, kv_before_len) == 0);
+    free(kv_after);
+    free(kv_before);
+    CHECK(stat(sjson_path, &st_chk) == 0);
+    CHECK(stat(vid_path, &st_chk) == 0);
+    CHECK(stat(kv_tmp_path, &st_chk) != 0);
+
+    /* ---- Part 4: Allow storage again -> WRA_ACT_LOGOUT cleanly deletes disk files ---- */
+    sh.allow_storage = true;
+    CHECK(de.prov->on_action(pctx, WRA_ACT_LOGOUT) == IKB_OK);
+    CHECK(sh.nested_violations == 0u && sh.end_without_begin == 0u && sh.active_depth == 0);
+    CHECK(stat(kv_path, &st_chk) != 0);
+    CHECK(stat(sjson_path, &st_chk) != 0);
+    CHECK(stat(vid_path, &st_chk) != 0);
+
+    CHECK(ibr_shell_remove_provider(shell, de.prov) == IKB_OK);
+    dual_entry_close(&de);
+    ibr_shell_destroy(shell);
+
+    ibr_pal_mem_stats_t mst;
+    ibr_pal_posix_mem_stats(pal_p, &mst);
+    CHECK(mst.fast_live_bytes == 0u && mst.large_live_bytes == 0u);
+    CHECK(ibr_pal_posix_open_file_count(pal_p) == 0u);
+    ibr_pal_posix_destroy(pal_p);
+    rm_rf(root_dir);
+}
+
+static void test_qa_regressions_pending_turn_repair_and_storage_hooks(void) {
+    run_qa_11a_pending_wrz_first_turn(false);
+    run_qa_11b_repair_before_cloud_progress(false);
+    run_qa_11c_storage_hooks_fail_closed(false);
+    if (g_tests_failed > 0) return;
+#ifdef WRA_PLUGIN_MODULE_PATH
+    run_qa_11a_pending_wrz_first_turn(true);
+    run_qa_11b_repair_before_cloud_progress(true);
+    run_qa_11c_storage_hooks_fail_closed(true);
+#endif
+}
+
 int main(void) {
     printf("Running weread-app Provider & rd_source_weread Dual-Entry Acceptance Suite...\n");
     RUN_TEST(test_auth_modal_and_corrupt_file_non_looping);
     RUN_TEST(test_static_and_dynamic_dual_entry_parity);
     RUN_TEST(test_cloud_utf16_resume_attach_client_and_s3_profile);
     RUN_TEST(test_in_reader_merge_slice_reload_and_corrupt_prefetch_guard);
+    RUN_TEST(test_p0_online_login_batched_shelf_and_cancellation);
+    RUN_TEST(test_p1_nonblocking_slow_network_page_turns);
+    RUN_TEST(test_p1_verified_cloud_resume_and_conflict_resolution);
+    RUN_TEST(test_p1_late_materialization_never_undoes_navigation);
+    RUN_TEST(test_p2_wake_recheck_active_placeholder_chapter);
+    RUN_TEST(test_p2_thousand_chapter_batch_catalog_and_mixed_states);
+    RUN_TEST(test_qa_regressions_pending_turn_repair_and_storage_hooks);
 
     if (g_tests_failed > 0) {
         fprintf(stderr, "FAILED: %d / %d test groups failed\n", g_tests_failed, g_tests_run);

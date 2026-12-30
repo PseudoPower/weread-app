@@ -34,9 +34,12 @@ typedef enum {
     WRA_ACT_MERGE_IKB    = 8,
     WRA_ACT_EXPORT_IKB   = 9,
     WRA_ACT_DELETE_CACHE = 10,
-    WRA_ACT_RETRY_RELOAD = 11,
-    WRA_ACT_BACK_SHELF   = 12,
-    WRA_ACT_LOGIN_CANCEL = 13
+    WRA_ACT_RETRY_RELOAD        = 11,
+    WRA_ACT_BACK_SHELF          = 12,
+    WRA_ACT_LOGIN_CANCEL        = 13,
+    WRA_ACT_CONFLICT_USE_CLOUD  = 14,
+    WRA_ACT_CONFLICT_KEEP_LOCAL = 15,
+    WRA_ACT_CONFLICT_DISMISS    = 16
 } wra_action_id_t;
 
 typedef struct {
@@ -51,6 +54,14 @@ typedef struct {
     void     (*destroy_ctx)(void *backend_ctx);
 } wra_http_backend_t;
 
+/* Optional platform storage transaction hooks (e.g. ESP32 SdAccessTransaction;
+ * NULL on desktop / dynamic plugin builds). */
+typedef struct {
+    void *ctx;
+    bool (*storage_begin)(void *ctx, void **out_token);
+    void (*storage_end)(void *ctx, void *token);
+} wra_platform_hooks_t;
+
 typedef struct {
     uint32_t jobs_submitted;
     uint32_t jobs_coalesced;
@@ -59,6 +70,11 @@ typedef struct {
     uint32_t stale_notifications_dropped;
     uint32_t inflight_jobs;
     ikb_err_t last_action_err;
+    uint32_t catalog_batch_queries;
+    uint32_t last_catalog_ikb_opens;
+    uint32_t last_catalog_ikb_index_scans;
+    uint32_t last_catalog_ikb_header_reads;
+    uint32_t last_catalog_ikb_index_reads;
 } wra_provider_stats_t;
 
 const ibr_provider_t *weread_provider_get(void);
@@ -66,6 +82,9 @@ const ibr_provider_t *weread_provider_get(void);
 /* Optional HTTP transport backend registration for POSIX standalone / plugin
  * builds (respects `pal->sys.network_online` at runtime; core remains curl-free). */
 void weread_provider_set_http_backend(const wra_http_backend_t *backend);
+
+/* Optional platform storage transaction hooks registration (NULL clears hooks). */
+void weread_provider_set_platform_hooks(const wra_platform_hooks_t *hooks);
 
 /* Bind an external `wr_client_t` (owned or borrowed) to an active provider
  * context created via `weread_provider_get()->init(&ctx, host)`. */
