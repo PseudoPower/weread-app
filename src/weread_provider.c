@@ -796,6 +796,14 @@ static void clear_account_vid_marker(wra_ctx_t *ctx) {
     if (rn > 0 && (size_t)rn < sizeof(ctx->ui_path_b)) {
         (void)remove(ctx->ui_path_b);
     }
+    if (ctx->kv_path[0] != '\0') {
+        (void)remove(ctx->kv_path);
+        int kn = snprintf(ctx->ui_path_b, sizeof(ctx->ui_path_b), "%s.tmp", ctx->kv_path);
+        if (kn > 0 && (size_t)kn < sizeof(ctx->ui_path_b)) {
+            (void)remove(ctx->ui_path_b);
+        }
+    }
+    ctx->mem_kv_count = 0u;
     DIR *dir = opendir(ctx->cache_dir);
     if (dir != NULL) {
         struct dirent *de = NULL;

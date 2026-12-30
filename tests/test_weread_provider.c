@@ -1552,10 +1552,18 @@ static void test_in_reader_merge_slice_reload_and_corrupt_prefetch_guard(void) {
     CHECK(ibr_pal_posix_pending_io_count(pal_p) == 0u);
     ibr_pal_posix_set_manual_io(pal_p, false);
 
-    /* 4C (Logout Hygiene): Explicit WRA_ACT_LOGOUT MUST remove .vid markers so a
-     * subsequent attach_client / fresh shell restart stays on AUTH_MODAL and does
-     * NOT zombie-relogin with synthetic access_token="offline"! */
+    /* 4C (Logout Hygiene): Explicit WRA_ACT_LOGOUT MUST remove .vid, session.json,
+     * AND session.kv so a FULL wra_shutdown + fresh wra_init + attach_client cycle
+     * (simulating leave/re-enter or reboot) stays on AUTH_MODAL and does NOT
+     * zombie-relogin with synthetic access_token="offline"! */
     CHECK(prov->on_action(pctx, WRA_ACT_LOGOUT) == IKB_OK);
+    CHECK(ibr_shell_present_if_needed(shell) == IKB_OK);
+    CHECK(ibr_shell_active_view_kind(shell) == IBR_VIEW_MODAL);
+
+    /* Full teardown + re-init of provider (reproduces ESP32 WeReadScreen leave/re-enter) */
+    CHECK(ibr_shell_remove_provider(shell, prov) == IKB_OK);
+    pctx = NULL;
+    CHECK(ibr_shell_add_provider(shell, prov, &pctx) == IKB_OK);
     CHECK(ibr_shell_present_if_needed(shell) == IKB_OK);
     CHECK(ibr_shell_active_view_kind(shell) == IBR_VIEW_MODAL);
 
