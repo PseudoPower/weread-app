@@ -6,6 +6,7 @@ cmake_minimum_required(VERSION 3.16)
 if(ESP_PLATFORM)
     idf_component_register(
         SRCS
+            "src/rd_source_weread.c"
             "src/weread_provider.c"
         INCLUDE_DIRS
             "include"
@@ -13,6 +14,8 @@ if(ESP_PLATFORM)
             libweread
             ibreader
             inkbook
+        PRIV_REQUIRES
+            freertos
     )
     set_property(TARGET ${COMPONENT_LIB} PROPERTY C_STANDARD 11)
     target_compile_options(${COMPONENT_LIB} PRIVATE -Wall -Wextra -Wshadow)
@@ -52,14 +55,24 @@ set(WRA_STRICT_WARN_FLAGS
     -Wshadow
 )
 
-if(WRA_IS_TOP_LEVEL AND WRA_SANITIZE)
-    set(IBR_SANITIZE ON CACHE BOOL "" FORCE)
-    set(IKB_SANITIZE ON CACHE BOOL "" FORCE)
-    add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer -g)
-    add_link_options(-fsanitize=address,undefined)
+# Always propagate WRA_SANITIZE (both ON and OFF) to ibreader, inkbook, and
+# libweread cache variables so toggling -DWRA_SANITIZE=ON -> -DWRA_SANITIZE=OFF
+# in the same build directory restores -Wframe-larger-than=512 across all cores.
+if(WRA_SANITIZE)
+    set(IBR_SANITIZE    ON CACHE BOOL "Propagate sanitizer flag to ibreader" FORCE)
+    set(IKB_SANITIZE    ON CACHE BOOL "Propagate sanitizer flag to inkbook" FORCE)
+    set(WEREAD_SANITIZE ON CACHE BOOL "Propagate sanitizer flag to libweread" FORCE)
+    if(WRA_IS_TOP_LEVEL)
+        add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer -g)
+        add_link_options(-fsanitize=address,undefined)
+    endif()
+else()
+    set(IBR_SANITIZE    OFF CACHE BOOL "Propagate sanitizer flag to ibreader" FORCE)
+    set(IKB_SANITIZE    OFF CACHE BOOL "Propagate sanitizer flag to inkbook" FORCE)
+    set(WEREAD_SANITIZE OFF CACHE BOOL "Propagate sanitizer flag to libweread" FORCE)
 endif()
 
-# Resolve ibreader (which brings inkbook::ikb + ibreader::sdk)
+# Resolve ibreader (which brings inkbook::ikb + ibreader::sdk + ibreader::pal_posix)
 if(NOT TARGET ibreader::sdk)
     if(NOT DEFINED WEREAD_APP_IBREADER_DIR)
         if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/external/ibreader/CMakeLists.txt")
@@ -75,7 +88,7 @@ if(NOT TARGET ibreader::sdk)
     add_subdirectory("${WEREAD_APP_IBREADER_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/ibreader" EXCLUDE_FROM_ALL)
 endif()
 
-# Resolve libweread (protocol & v2 offline cache core)
+# Resolve libweread (protocol & v2 offline cache core, WR_WITH_IKB enabled)
 if(NOT TARGET weread)
     if(NOT DEFINED WEREAD_APP_LIBWEREAD_DIR)
         if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/external/libweread/libweread/CMakeLists.txt")
@@ -86,13 +99,15 @@ if(NOT TARGET weread)
             message(FATAL_ERROR "libweread not found; initialize external/libweread submodule or set WEREAD_APP_LIBWEREAD_DIR")
         endif()
     endif()
+    set(WR_WITH_IKB ON CACHE BOOL "" FORCE)
     set(WEREAD_BUILD_CLI OFF CACHE BOOL "" FORCE)
     set(WEREAD_BUILD_TESTS OFF CACHE BOOL "" FORCE)
     add_subdirectory("${WEREAD_APP_LIBWEREAD_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/libweread" EXCLUDE_FROM_ALL)
 endif()
 
-# Core cross-platform WeRead provider state machine
+# Core cross-platform WeRead provider & rd_source_weread adapter (< 512 B stack)
 add_library(weread_provider STATIC
+    src/rd_source_weread.c
     src/weread_provider.c
 )
 add_library(weread_app::provider ALIAS weread_provider)
@@ -102,23 +117,57 @@ target_include_directories(weread_provider
 target_link_libraries(weread_provider
     PUBLIC ibreader::sdk weread
 )
+target_compile_definitions(weread_provider PRIVATE _POSIX_C_SOURCE=200809L)
 target_compile_options(weread_provider PRIVATE ${WRA_STRICT_WARN_FLAGS})
+if(NOT WRA_SANITIZE AND NOT CMAKE_C_FLAGS MATCHES "fsanitize")
+    target_compile_options(weread_provider PRIVATE -Wframe-larger-than=512)
+endif()
 
-# Artifact 1: Dynamic plugin module for ibreader (`libibr_weread.so` on Linux/RPi)
+# Artifact 1: Dynamic plugin module for ibreader (`libibr_weread.so` / `.dylib`)
 if(WRA_BUILD_PLUGIN)
     add_library(ibr_weread MODULE
         src/plugin_entry.c
     )
     target_link_libraries(ibr_weread PRIVATE weread_provider weread_posix)
+    target_compile_definitions(ibr_weread PRIVATE _POSIX_C_SOURCE=200809L)
     target_compile_options(ibr_weread PRIVATE ${WRA_STRICT_WARN_FLAGS})
 endif()
 
 # Artifact 2: Turnkey zero-plugin-config standalone WeRead E-Ink application
 if(WRA_BUILD_STANDALONE)
+    find_package(SDL2 QUIET)
+    if(NOT SDL2_FOUND)
+        find_package(PkgConfig QUIET)
+        if(PkgConfig_FOUND)
+            pkg_check_modules(SDL2 QUIET sdl2)
+        endif()
+    endif()
+
     add_executable(weread-app
         apps/standalone/main.c
     )
-    target_link_libraries(weread-app PRIVATE weread_provider weread_posix)
+    target_link_libraries(weread-app PRIVATE
+        weread_provider
+        weread_posix
+        ibreader::pal_posix
+    )
+    if(SDL2_FOUND)
+        target_compile_definitions(weread-app PRIVATE WRA_HAVE_SDL2=1)
+        if(TARGET SDL2::SDL2)
+            target_link_libraries(weread-app PRIVATE SDL2::SDL2)
+        else()
+            target_include_directories(weread-app SYSTEM PRIVATE ${SDL2_INCLUDE_DIRS})
+            foreach(_sdl_inc IN LISTS SDL2_INCLUDE_DIRS)
+                if(EXISTS "${_sdl_inc}/SDL2/SDL.h")
+                    target_include_directories(weread-app SYSTEM PRIVATE "${_sdl_inc}/SDL2")
+                endif()
+            endforeach()
+            if(SDL2_LIBRARY_DIRS)
+                target_link_directories(weread-app PRIVATE ${SDL2_LIBRARY_DIRS})
+            endif()
+            target_link_libraries(weread-app PRIVATE ${SDL2_LIBRARIES})
+        endif()
+    endif()
     target_compile_definitions(weread-app PRIVATE _POSIX_C_SOURCE=200809L)
     target_compile_options(weread-app PRIVATE ${WRA_STRICT_WARN_FLAGS})
 endif()
@@ -128,9 +177,14 @@ if(WRA_BUILD_TESTS)
     add_executable(test_weread_provider
         tests/test_weread_provider.c
     )
-    target_link_libraries(test_weread_provider PRIVATE weread_provider ${CMAKE_DL_LIBS})
+    target_link_libraries(test_weread_provider PRIVATE
+        weread_provider
+        ibreader::pal_posix
+        ${CMAKE_DL_LIBS}
+    )
     target_compile_definitions(test_weread_provider PRIVATE _POSIX_C_SOURCE=200809L)
     if(WRA_BUILD_PLUGIN)
+        add_dependencies(test_weread_provider ibr_weread)
         target_compile_definitions(test_weread_provider PRIVATE
             WRA_PLUGIN_MODULE_PATH="$<TARGET_FILE:ibr_weread>"
         )
