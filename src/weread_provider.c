@@ -1117,8 +1117,18 @@ static void sort_shelf_by_recency(wra_ctx_t *ctx) {
     }
 }
 
+static bool wra_client_logged_in_locked(wra_ctx_t *ctx) {
+    if (ctx == NULL || ctx->client == NULL) {
+        return false;
+    }
+    wra_mutex_lock(&ctx->client_lock);
+    bool logged = wr_client_is_logged_in(ctx->client);
+    wra_mutex_unlock(&ctx->client_lock);
+    return logged;
+}
+
 static void update_shelf_status_text(wra_ctx_t *ctx) {
-    bool logged = (ctx->client != NULL && wr_client_is_logged_in(ctx->client));
+    bool logged = wra_client_logged_in_locked(ctx);
     const char *net_str = wra_is_online(ctx)
                         ? (logged ? "已登录" : "未登录")
                         : "离线书架";
@@ -1131,7 +1141,7 @@ static void reload_shelf_from_disk(wra_ctx_t *ctx) {
         return;
     }
     free_shelf_items(ctx);
-    if (ctx->client == NULL || !wr_client_is_logged_in(ctx->client)) {
+    if (!wra_client_logged_in_locked(ctx)) {
         update_shelf_status_text(ctx);
         return;
     }
@@ -2226,7 +2236,7 @@ static ikb_err_t wra_describe_view(void *raw_ctx, ibr_view_desc_t *out_view) {
     }
     memset(out_view, 0, sizeof(*out_view));
 
-    bool logged_in = (ctx->client != NULL && wr_client_is_logged_in(ctx->client));
+    bool logged_in = wra_client_logged_in_locked(ctx);
     if (!logged_in && ctx->screen == WRA_SCREEN_AUTH_MODAL) {
         out_view->kind                    = IBR_VIEW_MODAL;
         out_view->modal.title             = "微信读书";
@@ -2534,7 +2544,7 @@ static ikb_err_t wra_on_action(void *raw_ctx, uint32_t action_id) {
     if (action_id == WRA_ACT_LOGIN_CANCEL) {
         wra_large_free(&ctx->host, ctx->qr_bmp.pixels);
         memset(&ctx->qr_bmp, 0, sizeof(ctx->qr_bmp));
-        if (ctx->shelf_count > 0u || (ctx->client != NULL && wr_client_is_logged_in(ctx->client))) {
+        if (ctx->shelf_count > 0u || wra_client_logged_in_locked(ctx)) {
             ctx->screen = WRA_SCREEN_SHELF;
         }
         if (ctx->host.request_redraw != NULL) {
@@ -2696,9 +2706,17 @@ static ikb_err_t wra_on_action(void *raw_ctx, uint32_t action_id) {
     }
 
     if (action_id == WRA_ACT_REFRESH) {
-        if (ctx->client != NULL && wr_client_is_logged_in(ctx->client)) {
-            wr_client_set_metadata_max_age(ctx->client,
-                                           wra_is_online(ctx) ? 0u : UINT32_MAX);
+        bool logged = false;
+        if (ctx->client != NULL) {
+            wra_mutex_lock(&ctx->client_lock);
+            logged = wr_client_is_logged_in(ctx->client);
+            if (logged) {
+                wr_client_set_metadata_max_age(ctx->client,
+                                               wra_is_online(ctx) ? 0u : UINT32_MAX);
+            }
+            wra_mutex_unlock(&ctx->client_lock);
+        }
+        if (logged) {
             reload_shelf_from_disk(ctx);
         }
         ctx->screen = WRA_SCREEN_SHELF;
