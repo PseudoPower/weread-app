@@ -1,0 +1,6 @@
+[submodule "external/ibreader"]
+	path = external/ibreader
+	url = ../ibreader.git
+[submodule "external/libweread"]
+	path = external/libweread
+	url = ../libweread.git
