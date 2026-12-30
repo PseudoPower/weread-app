@@ -15,7 +15,7 @@ extern "C" {
 /* -------------------------------------------------------------------------
  * WeRead Content Provider for ibreader & standalone weread-app
  *
- * Exposes a single `ibr_provider_t` descriptor (`IBR_PROVIDER_API_V1`) that
+ * Exposes a single `ibr_provider_t` descriptor (`IBR_PROVIDER_API_V2`) that
  * drives identically across:
  *   1) Turnkey standalone `weread-app` (boots straight into WeRead QR/Shelf,
  *      with zero plugin configuration UI);

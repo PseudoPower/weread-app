@@ -39,6 +39,9 @@
 #define WRA_SHELF_BATCH_SIZE     20u
 #define WRA_SHELF_COVER_WARM_MAX 10u
 #define WRA_SHELF_MAX_BOOKS      4096u
+#define WRA_MAX_DEFERRED_CONFLICTS 8u
+
+_Static_assert(WRA_SHELF_BATCH_SIZE <= 32u, "WRA_SHELF_BATCH_SIZE must fit in uint32_t mask");
 
 /* -------------------------------------------------------------------------
  * Portable Mutex (`pthread_mutex_t` on POSIX, FreeRTOS mutex on ESP-IDF)
@@ -296,6 +299,15 @@ typedef struct wra_doc_s {
     uint32_t            cached_view_uid;
 } wra_doc_t;
 
+typedef struct {
+    bool             active;
+    bool             dismissed_once;
+    char             account_vid[WR_MAX_VID_LEN];
+    wr_book_t        book;
+    wr_sync_record_t local_rec;
+    wr_progress_t    observed_cloud;
+} wra_deferred_conflict_t;
+
 typedef struct wra_ctx_s {
     ibr_host_t                host;
     wra_platform_hooks_t      platform_hooks;
@@ -335,15 +347,21 @@ typedef struct wra_ctx_s {
     char                      modal_body[192];
     rd_bitmap_t               qr_bmp;
 
-    /* Sync conflict modal state (UI thread only) */
+    /* Sync conflict modal state & isolated return context (UI thread only) */
     bool                      conflict_active;
     wra_screen_t              conflict_return_screen;
+    bool                      conflict_return_has_book;
+    uint32_t                  conflict_return_shelf_idx;
+    char                      conflict_return_book_id[WR_MAX_BOOK_ID_LEN];
+    int32_t                   conflict_return_book_version;
+    rd_position_t             conflict_return_pos;
     uint32_t                  conflict_shelf_idx;
     char                      conflict_account_vid[WR_MAX_VID_LEN];
     wr_book_t                 conflict_book;
     wr_sync_record_t          conflict_local_rec;
     wr_progress_t             conflict_observed_cloud;
     char                      conflict_body[400];
+    wra_deferred_conflict_t   deferred_conflicts[WRA_MAX_DEFERRED_CONFLICTS];
 
     /* Shelf state */
     wra_shelf_item_t         *shelf;
@@ -1625,12 +1643,213 @@ static void update_shelf_status_text(wra_ctx_t *ctx) {
              "%s · 共 %lu 本", net_str, (unsigned long)ctx->shelf_count);
 }
 
+static uint32_t find_shelf_idx_by_book_id(const wra_ctx_t *ctx, const char *book_id) {
+    if (ctx == NULL || book_id == NULL) {
+        return UINT32_MAX;
+    }
+    for (uint32_t i = 0u; i < ctx->shelf_count; i++) {
+        if (strcmp(ctx->shelf[i].book.book_id, book_id) == 0) {
+            return i;
+        }
+    }
+    return UINT32_MAX;
+}
+
+typedef struct {
+    wra_screen_t  return_screen;
+    bool          return_has_book;
+    uint32_t      return_shelf_idx;
+    const char   *return_book_id;
+    int32_t       return_book_version;
+    rd_position_t return_pos;
+} wra_conflict_return_t;
+
+static void clear_all_deferred_conflicts(wra_ctx_t *ctx) {
+    if (ctx == NULL) {
+        return;
+    }
+    ctx->conflict_active              = false;
+    ctx->conflict_return_has_book     = false;
+    ctx->conflict_return_book_id[0]   = '\0';
+    ctx->conflict_return_book_version = 0;
+    memset(&ctx->conflict_return_pos, 0, sizeof(ctx->conflict_return_pos));
+    memset(ctx->deferred_conflicts, 0, sizeof(ctx->deferred_conflicts));
+}
+
+static wra_deferred_conflict_t *find_deferred_conflict(wra_ctx_t *ctx,
+                                                       const char *account_vid,
+                                                       const char *book_id,
+                                                       int32_t version) {
+    if (ctx == NULL || book_id == NULL || book_id[0] == '\0') {
+        return NULL;
+    }
+    const char *vid = (account_vid != NULL) ? account_vid : "";
+    for (uint32_t i = 0u; i < WRA_MAX_DEFERRED_CONFLICTS; i++) {
+        wra_deferred_conflict_t *d = &ctx->deferred_conflicts[i];
+        if (d->active
+            && d->book.version == version
+            && strcmp(d->book.book_id, book_id) == 0
+            && strcmp(d->account_vid, vid) == 0) {
+            return d;
+        }
+    }
+    return NULL;
+}
+
+static void upsert_deferred_conflict(wra_ctx_t *ctx,
+                                     const char *account_vid,
+                                     const wr_book_t *book,
+                                     const wr_sync_record_t *local_rec,
+                                     const wr_progress_t *observed,
+                                     bool set_dismissed,
+                                     bool dismissed_val) {
+    if (ctx == NULL || book == NULL || book->book_id[0] == '\0'
+        || local_rec == NULL || observed == NULL) {
+        return;
+    }
+    const char *vid = (account_vid != NULL) ? account_vid : "";
+    wra_deferred_conflict_t *slot = find_deferred_conflict(ctx, vid, book->book_id, book->version);
+    if (slot == NULL) {
+        for (uint32_t i = 0u; i < WRA_MAX_DEFERRED_CONFLICTS; i++) {
+            if (!ctx->deferred_conflicts[i].active) {
+                slot = &ctx->deferred_conflicts[i];
+                break;
+            }
+        }
+    }
+    if (slot == NULL) {
+        for (uint32_t i = 0u; i < WRA_MAX_DEFERRED_CONFLICTS; i++) {
+            if (ctx->deferred_conflicts[i].dismissed_once) {
+                slot = &ctx->deferred_conflicts[i];
+                break;
+            }
+        }
+    }
+    if (slot == NULL) {
+        slot = &ctx->deferred_conflicts[0];
+    }
+    bool prev_dismissed = slot->active ? slot->dismissed_once : false;
+    slot->active         = true;
+    slot->dismissed_once = set_dismissed ? dismissed_val : prev_dismissed;
+    wra_copy_str(slot->account_vid, sizeof(slot->account_vid), vid);
+    slot->book           = *book;
+    slot->local_rec      = *local_rec;
+    slot->observed_cloud = *observed;
+}
+
+static void remove_deferred_conflict(wra_ctx_t *ctx,
+                                     const char *account_vid,
+                                     const char *book_id,
+                                     int32_t version) {
+    wra_deferred_conflict_t *d = find_deferred_conflict(ctx, account_vid, book_id, version);
+    if (d != NULL) {
+        memset(d, 0, sizeof(*d));
+    }
+}
+
+static void prune_stale_deferred_conflicts(wra_ctx_t *ctx) {
+    if (ctx == NULL) {
+        return;
+    }
+    bool logged = false;
+    wra_mutex_lock(&ctx->client_lock);
+    if (ctx->client != NULL && wr_client_is_logged_in(ctx->client)) {
+        wr_client_get_session(ctx->client, &ctx->ui_sess);
+        logged = true;
+    }
+    wra_mutex_unlock(&ctx->client_lock);
+
+    for (uint32_t i = 0u; i < WRA_MAX_DEFERRED_CONFLICTS; i++) {
+        wra_deferred_conflict_t *d = &ctx->deferred_conflicts[i];
+        if (!d->active) {
+            continue;
+        }
+        bool stale = !logged
+                  || (d->account_vid[0] != '\0'
+                      && strcmp(d->account_vid, ctx->ui_sess.vid) != 0);
+        if (!stale) {
+            uint32_t sidx = find_shelf_idx_by_book_id(ctx, d->book.book_id);
+            if (sidx < ctx->shelf_count
+                && ctx->shelf[sidx].book.version != d->book.version) {
+                stale = true;
+            }
+        }
+        if (stale) {
+            memset(d, 0, sizeof(*d));
+        }
+    }
+}
+
+static void present_conflict_modal(wra_ctx_t *ctx,
+                                   uint32_t shelf_idx,
+                                   const char *account_vid,
+                                   const wr_book_t *book,
+                                   const wr_sync_record_t *local_rec,
+                                   const wr_progress_t *observed,
+                                   const wra_conflict_return_t *ret) {
+    if (ctx == NULL || book == NULL || local_rec == NULL || observed == NULL) {
+        return;
+    }
+    if (ctx->screen != WRA_SCREEN_CONFLICT_MODAL && ret != NULL) {
+        ctx->conflict_return_screen = (ret->return_screen == WRA_SCREEN_CONFLICT_MODAL)
+                                    ? WRA_SCREEN_SHELF
+                                    : ret->return_screen;
+        ctx->conflict_return_has_book     = ret->return_has_book;
+        ctx->conflict_return_shelf_idx    = ret->return_shelf_idx;
+        wra_copy_str(ctx->conflict_return_book_id, sizeof(ctx->conflict_return_book_id),
+                     ret->return_book_id);
+        ctx->conflict_return_book_version = ret->return_book_version;
+        ctx->conflict_return_pos          = ret->return_pos;
+    } else if (ctx->screen != WRA_SCREEN_CONFLICT_MODAL) {
+        ctx->conflict_return_screen       = ctx->screen;
+        ctx->conflict_return_has_book     = false;
+        ctx->conflict_return_shelf_idx    = UINT32_MAX;
+        ctx->conflict_return_book_id[0]   = '\0';
+        ctx->conflict_return_book_version = 0;
+        memset(&ctx->conflict_return_pos, 0, sizeof(ctx->conflict_return_pos));
+    }
+
+    ctx->conflict_shelf_idx      = shelf_idx;
+    wra_copy_str(ctx->conflict_account_vid, sizeof(ctx->conflict_account_vid), account_vid);
+    ctx->conflict_book           = *book;
+    ctx->conflict_local_rec      = *local_rec;
+    ctx->conflict_observed_cloud = *observed;
+    ctx->conflict_active         = true;
+
+    const char *bname = (ctx->conflict_book.title[0] != '\0')
+                      ? ctx->conflict_book.title
+                      : ctx->conflict_book.book_id;
+    if (ctx->conflict_observed_cloud.present) {
+        snprintf(ctx->conflict_body, sizeof(ctx->conflict_body),
+                 "《%s》检测到多端阅读进度冲突：本地第 %ld 章(偏移 %ld)，"
+                 "云端第 %ld 章(偏移 %ld)。请选择处理方式：",
+                 bname,
+                 (long)ctx->conflict_local_rec.chapter_idx,
+                 (long)ctx->conflict_local_rec.units,
+                 (long)ctx->conflict_observed_cloud.chapter_idx,
+                 (long)ctx->conflict_observed_cloud.chapter_offset);
+    } else {
+        snprintf(ctx->conflict_body, sizeof(ctx->conflict_body),
+                 "《%s》云端进度与本地基线不一致：本地第 %ld 章(偏移 %ld)，"
+                 "云端暂无记录。请选择处理方式：",
+                 bname,
+                 (long)ctx->conflict_local_rec.chapter_idx,
+                 (long)ctx->conflict_local_rec.units);
+    }
+
+    ctx->screen = WRA_SCREEN_CONFLICT_MODAL;
+    if (ctx->host.request_redraw != NULL) {
+        ctx->host.request_redraw(ctx->host.host_ctx);
+    }
+}
+
 static void reload_shelf_from_disk(wra_ctx_t *ctx) {
     if (ctx == NULL) {
         return;
     }
     free_shelf_items(ctx);
     if (!wra_client_logged_in_locked(ctx)) {
+        prune_stale_deferred_conflicts(ctx);
         update_shelf_status_text(ctx);
         return;
     }
@@ -1656,6 +1875,7 @@ static void reload_shelf_from_disk(wra_ctx_t *ctx) {
     if (ctx->selected_shelf_idx >= ctx->shelf_count) {
         ctx->selected_shelf_idx = 0u;
     }
+    prune_stale_deferred_conflicts(ctx);
     update_shelf_status_text(ctx);
 }
 
@@ -1723,15 +1943,17 @@ static void refresh_catalog_badges(wra_ctx_t *ctx) {
 
     wr_ikb_batch_stats_t bstats;
     memset(&bstats, 0, sizeof(bstats));
+    wr_ikb_batch_report_t breport;
+    memset(&breport, 0, sizeof(breport));
     wr_err_t brc = WR_ERR_INVALID_ARG;
     if (!invalid_uid) {
         brc = WR_ERR_STORAGE;
         wra_mutex_lock(&ctx->client_lock);
         void *stok = NULL;
         if (wra_storage_begin(ctx, &stok)) {
-            brc = wr_ikb_resolve_chapters_batch(ctx->client, &ctx->cat_book,
-                                                uids, (size_t)ctx->cat_count,
-                                                statuses, &bstats);
+            brc = wr_ikb_resolve_chapters_batch_ex(ctx->client, &ctx->cat_book,
+                                                   uids, (size_t)ctx->cat_count,
+                                                   NULL, statuses, &bstats, &breport);
             wra_storage_end(ctx, stok);
         }
         wra_mutex_unlock(&ctx->client_lock);
@@ -2153,6 +2375,14 @@ typedef struct {
     const wra_job_slot_t *job;
 } wra_book_vec_t;
 
+typedef struct {
+    wra_book_vec_t *bv;
+    const char    **req_ids;
+    size_t          req_count;
+    uint32_t        matched_mask;
+    bool            unexpected_id;
+} wra_shelf_batch_verify_t;
+
 static bool on_sync_shelf_id(const wr_shelf_id_t *item, void *raw) {
     wra_id_vec_t *v = (wra_id_vec_t *)raw;
     if (wra_job_is_aborted(v->ctx, v->job, true)) {
@@ -2193,13 +2423,33 @@ static bool on_sync_shelf_id(const wr_shelf_id_t *item, void *raw) {
 }
 
 static bool on_sync_shelf_book(const wr_book_t *book, void *raw) {
-    wra_book_vec_t *v = (wra_book_vec_t *)raw;
+    wra_shelf_batch_verify_t *ver = (wra_shelf_batch_verify_t *)raw;
+    if (ver == NULL || ver->bv == NULL) {
+        return false;
+    }
+    wra_book_vec_t *v = ver->bv;
     if (wra_job_is_aborted(v->ctx, v->job, true)) {
         return false;
     }
     if (book == NULL || book->book_id[0] == '\0') {
+        ver->unexpected_id = true;
         return true;
     }
+
+    size_t match_idx = ver->req_count;
+    for (size_t j = 0u; j < ver->req_count; j++) {
+        if (ver->req_ids[j] != NULL && strcmp(ver->req_ids[j], book->book_id) == 0) {
+            match_idx = j;
+            break;
+        }
+    }
+    if (match_idx >= ver->req_count) {
+        ver->unexpected_id = true;
+        return true;
+    }
+
+    ver->matched_mask |= (1u << match_idx);
+
     for (size_t i = 0u; i < v->count; i++) {
         if (strcmp(v->items[i].book_id, book->book_id) == 0) {
             v->items[i] = *book;
@@ -2260,10 +2510,11 @@ typedef struct {
     wr_progress_t     observed;
     wr_qr_session_t   qr;
     char              wx_code[128];
-    wra_completion_t  comp;
-    const char       *batch_ptrs[WRA_SHELF_BATCH_SIZE];
-    char              cov_key[WR_IMAGE_KEY_LEN];
-    wr_book_t         empty_book;
+    wra_completion_t         comp;
+    const char              *batch_ptrs[WRA_SHELF_BATCH_SIZE];
+    wra_shelf_batch_verify_t batch_verify;
+    char                     cov_key[WR_IMAGE_KEY_LEN];
+    wr_book_t                empty_book;
 
     /* Optional chained job to submit right after releasing current job slot */
     wra_job_kind_t    chain_kind;
@@ -2525,23 +2776,44 @@ static wr_err_t worker_run_shelf_sync(wra_ctx_t *ctx, const wra_job_slot_t *job,
                 ws->batch_ptrs[j] = idv.ids[off + j];
             }
             size_t prev_cnt = bv.count;
-            rc = wr_shelf_fetch_books(wc, ws->batch_ptrs, batch_n, on_sync_shelf_book, &bv);
+            memset(&ws->batch_verify, 0, sizeof(ws->batch_verify));
+            ws->batch_verify.bv        = &bv;
+            ws->batch_verify.req_ids   = ws->batch_ptrs;
+            ws->batch_verify.req_count = batch_n;
+            rc = wr_shelf_fetch_books(wc, ws->batch_ptrs, batch_n,
+                                      on_sync_shelf_book, &ws->batch_verify);
             if (rc == WR_ERR_AUTH_EXPIRED && wr_client_is_logged_in(wc)
                 && !wra_job_is_aborted(ctx, job, true)) {
                 if (wr_auth_refresh(wc, "/shelf/syncbook") == WR_OK) {
-                    bv.count = prev_cnt;
-                    bv.oom   = false;
-                    rc = wr_shelf_fetch_books(wc, ws->batch_ptrs, batch_n, on_sync_shelf_book, &bv);
+                    bv.count                       = prev_cnt;
+                    bv.oom                         = false;
+                    ws->batch_verify.matched_mask  = 0u;
+                    ws->batch_verify.unexpected_id = false;
+                    rc = wr_shelf_fetch_books(wc, ws->batch_ptrs, batch_n,
+                                              on_sync_shelf_book, &ws->batch_verify);
                 }
             }
             if (bv.oom) {
                 rc = WR_ERR_NOMEM;
+            }
+            if (rc == WR_OK) {
+                uint32_t expected_mask = (batch_n == 32u)
+                                       ? UINT32_MAX
+                                       : ((1u << batch_n) - 1u);
+                if (ws->batch_verify.matched_mask != expected_mask
+                    || ws->batch_verify.unexpected_id) {
+                    rc = WR_ERR_SERVER;
+                }
             }
             if (rc != WR_OK) {
                 /* Atomic snapshot guarantee: abort immediately without touching disk! */
                 break;
             }
         }
+    }
+
+    if (rc == WR_OK && bv.count != idv.count) {
+        rc = WR_ERR_SERVER;
     }
 
     /* Atomic commit: persist meta.json + shelf.jsonl ONLY after ALL batches succeed! */
@@ -3347,7 +3619,9 @@ static void doc_on_position_changed(void *doc_ctx, uint32_t chapter_index,
     cancel_pending_restore(doc);
 
     if (doc->cur_uid != pos.chapter_uid) {
-        doc->repaired_uid = UINT32_MAX;
+        doc->repaired_uid        = UINT32_MAX;
+        doc->last_notify_uid     = 0u;
+        doc->last_notify_updated = false;
     }
     doc->cur_uid  = pos.chapter_uid;
     doc->last_pos = pos;
@@ -3471,6 +3745,10 @@ static void doc_on_missing_chapter(void *doc_ctx, uint32_t chapter_index,
         doc->user_navigated         = true;
         cancel_pending_restore(doc);
     }
+    if (doc->cur_uid != chapter_uid) {
+        doc->last_notify_uid     = 0u;
+        doc->last_notify_updated = false;
+    }
     doc->cur_uid = chapter_uid;
 
     /* Do not repeatedly re-download a chapter with a concrete corrupt/IO error */
@@ -3541,7 +3819,9 @@ static void doc_on_chapter_opened(void *doc_ctx, uint32_t chapter_uid,
     }
 
     if (doc->cur_uid != chapter_uid) {
-        doc->repaired_uid = UINT32_MAX;
+        doc->repaired_uid        = UINT32_MAX;
+        doc->last_notify_uid     = 0u;
+        doc->last_notify_updated = false;
     }
     doc->cur_uid = chapter_uid;
 
@@ -3568,14 +3848,19 @@ static void doc_on_close(void *doc_ctx) {
         ctx->active_doc = NULL;
         doc->detached   = true;
 
-        bool push_sync = (ctx->screen == WRA_SCREEN_READER)
+        wra_mutex_lock(&ctx->job_lock);
+        bool is_shutting_down = ctx->shutting_down;
+        wra_mutex_unlock(&ctx->job_lock);
+
+        bool push_sync = !is_shutting_down
+                      && (ctx->screen == WRA_SCREEN_READER)
                       && wra_is_online(ctx)
                       && (ctx->http_backend != NULL);
         if (push_sync) {
             submit_reader_job(ctx, WRA_JOB_PUSH_SYNC, 0ull,
                               doc->account_vid, &doc->book, NULL, 0u);
         }
-        if (ctx->screen == WRA_SCREEN_READER) {
+        if (!is_shutting_down && ctx->screen == WRA_SCREEN_READER) {
             if (doc->shelf_idx < ctx->shelf_count && ctx->client != NULL) {
                 wra_mutex_lock(&ctx->client_lock);
                 void *stok = NULL;
@@ -3700,6 +3985,7 @@ static ikb_err_t open_shelf_book_ex(wra_ctx_t *ctx, uint32_t shelf_idx,
     uint32_t pend_u16_uid = opts->pending_uid;
     int32_t  pend_u16     = opts->pending_u16;
     bool     pend_ver     = opts->pending_verified;
+    bool     has_pend_prog = false;
 
     if (opts->explicit_pos) {
         init_pos = opts->target_pos;
@@ -3713,44 +3999,119 @@ static ikb_err_t open_shelf_book_ex(wra_ctx_t *ctx, uint32_t shelf_idx,
         wra_mutex_lock(&ctx->client_lock);
         void *stok = NULL;
         if (wra_storage_begin(ctx, &stok)) {
+            memset(&ctx->ui_sync_rec, 0, sizeof(ctx->ui_sync_rec));
+            bool has_wrq = (wr_sync_load_record(ctx->client, ctx->cat_book.book_id,
+                                                ctx->cat_book.version,
+                                                &ctx->ui_sync_rec) == WR_OK);
             bool has_local = (wr_sync_load_position(ctx->client, ctx->cat_book.book_id,
-                                                    ctx->cat_book.version, &ctx->ui_lpos) == WR_OK
+                                                    ctx->cat_book.version,
+                                                    &ctx->ui_lpos) == WR_OK
                               && ctx->ui_lpos.uid >= 0);
-            int32_t local_units = -1;
-            if (has_local) {
-                if (wr_sync_load_record(ctx->client, ctx->cat_book.book_id,
-                                        ctx->cat_book.version, &ctx->ui_sync_rec) == WR_OK
-                    && wr_sync_same_anchor(&ctx->ui_sync_rec.local, &ctx->ui_lpos)) {
-                    local_units = ctx->ui_sync_rec.units;
-                } else if (wr_ikb_chapter_utf8_to_utf16(ctx->client, &ctx->cat_book,
-                                                        ctx->ui_lpos.uid, ctx->ui_lpos.offset,
-                                                        &local_units) != WR_OK) {
-                    local_units = -1;
-                }
-            }
 
-            if (has_cloud && wr_sync_cloud_is_newer(&ctx->ui_cprog,
-                                                    has_local ? &ctx->ui_lpos : NULL,
-                                                    local_units)) {
-                init_pos.chapter_uid = (uint32_t)ctx->ui_cprog.chapter_uid;
-                init_pos.text_offset = 0u;
-                if (ctx->ui_cprog.chapter_offset > 0) {
-                    uint32_t u8 = 0u;
-                    if (wr_ikb_chapter_utf16_to_utf8(ctx->client, &ctx->cat_book,
-                                                     ctx->ui_cprog.chapter_uid,
-                                                     ctx->ui_cprog.chapter_offset,
-                                                     &u8) == WR_OK) {
+            if (has_wrq && wr_sync_record_has_pending_cloud_target(&ctx->ui_sync_rec)) {
+                /* P1-2: Restore persisted unconverted WRQ2 cloud target (online & offline). */
+                wr_progress_t target = ctx->ui_sync_rec.base;
+                uint32_t target_ch_idx = 0u;
+                bool in_cat = (rd_source_weread_find_uid(doc->src,
+                                                         (uint32_t)target.chapter_uid,
+                                                         &target_ch_idx) != NULL);
+                if (in_cat) {
+                    bool conv_ok = false;
+                    uint32_t u8  = 0u;
+                    if (target.chapter_offset == 0) {
+                        memset(&ctx->ui_res, 0, sizeof(ctx->ui_res));
+                        if (wr_ikb_resolve_chapter(ctx->client, &ctx->cat_book,
+                                                   target.chapter_uid, &ctx->ui_res) == WR_OK
+                            && wr_ikc_resolved_is_ready(&ctx->ui_res)) {
+                            conv_ok = true;
+                            u8      = 0u;
+                        }
+                    } else if (wr_ikb_chapter_utf16_to_utf8(ctx->client, &ctx->cat_book,
+                                                            target.chapter_uid,
+                                                            target.chapter_offset,
+                                                            &u8) == WR_OK) {
+                        conv_ok = true;
+                    }
+
+                    if (conv_ok) {
+                        uint32_t ch_tot = rd_source_weread_count(doc->src);
+                        build_adopted_local_pos(ctx, (uint32_t)target.chapter_uid, u8,
+                                                target_ch_idx, ch_tot, target.updated,
+                                                &ctx->ui_lpos);
+                        wr_err_t arc = wr_sync_adopt_cloud(ctx->client,
+                                                           ctx->cat_book.book_id,
+                                                           ctx->cat_book.version,
+                                                           &ctx->ui_lpos, &target,
+                                                           &ctx->ui_sync_rec);
+                        init_pos.chapter_uid = (uint32_t)target.chapter_uid;
                         init_pos.text_offset = u8;
+                        if (arc == WR_OK) {
+                            pend_active = false;
+                            if (shelf_idx < ctx->shelf_count
+                                && strcmp(ctx->shelf[shelf_idx].book.book_id,
+                                          ctx->cat_book.book_id) == 0) {
+                                ctx->shelf[shelf_idx].local_pos     = ctx->ui_sync_rec.local;
+                                ctx->shelf[shelf_idx].has_local_pos = true;
+                            }
+                        } else if (arc != WR_ERR_ABORTED) {
+                            pend_active   = true;
+                            pend_u16_uid  = (uint32_t)target.chapter_uid;
+                            pend_u16      = target.chapter_offset;
+                            pend_ver      = true;
+                            ctx->ui_cprog = target;
+                            has_pend_prog = true;
+                        }
                     } else {
-                        pend_active  = true;
-                        pend_u16_uid = (uint32_t)ctx->ui_cprog.chapter_uid;
-                        pend_u16     = ctx->ui_cprog.chapter_offset;
-                        pend_ver     = false;
+                        init_pos.chapter_uid = (uint32_t)target.chapter_uid;
+                        init_pos.text_offset = 0u;
+                        pend_active          = true;
+                        pend_u16_uid         = (uint32_t)target.chapter_uid;
+                        pend_u16             = target.chapter_offset;
+                        pend_ver             = true;
+                        ctx->ui_cprog        = target;
+                        has_pend_prog        = true;
+                    }
+                } else if (has_local) {
+                    init_pos.chapter_uid = (uint32_t)ctx->ui_lpos.uid;
+                    init_pos.text_offset = ctx->ui_lpos.offset;
+                }
+            } else {
+                int32_t local_units = -1;
+                if (has_local) {
+                    if (has_wrq && !ctx->ui_sync_rec.local_unresolved
+                        && wr_sync_same_anchor(&ctx->ui_sync_rec.local, &ctx->ui_lpos)) {
+                        local_units = ctx->ui_sync_rec.units;
+                    } else if (wr_ikb_chapter_utf8_to_utf16(ctx->client, &ctx->cat_book,
+                                                            ctx->ui_lpos.uid,
+                                                            ctx->ui_lpos.offset,
+                                                            &local_units) != WR_OK) {
+                        local_units = -1;
                     }
                 }
-            } else if (has_local) {
-                init_pos.chapter_uid = (uint32_t)ctx->ui_lpos.uid;
-                init_pos.text_offset = ctx->ui_lpos.offset;
+
+                if (has_cloud && wr_sync_cloud_is_newer(&ctx->ui_cprog,
+                                                        has_local ? &ctx->ui_lpos : NULL,
+                                                        local_units)) {
+                    init_pos.chapter_uid = (uint32_t)ctx->ui_cprog.chapter_uid;
+                    init_pos.text_offset = 0u;
+                    if (ctx->ui_cprog.chapter_offset > 0) {
+                        uint32_t u8 = 0u;
+                        if (wr_ikb_chapter_utf16_to_utf8(ctx->client, &ctx->cat_book,
+                                                         ctx->ui_cprog.chapter_uid,
+                                                         ctx->ui_cprog.chapter_offset,
+                                                         &u8) == WR_OK) {
+                            init_pos.text_offset = u8;
+                        } else {
+                            pend_active  = true;
+                            pend_u16_uid = (uint32_t)ctx->ui_cprog.chapter_uid;
+                            pend_u16     = ctx->ui_cprog.chapter_offset;
+                            pend_ver     = false;
+                        }
+                    }
+                } else if (has_local) {
+                    init_pos.chapter_uid = (uint32_t)ctx->ui_lpos.uid;
+                    init_pos.text_offset = ctx->ui_lpos.offset;
+                }
             }
             wra_storage_end(ctx, stok);
         }
@@ -3772,6 +4133,8 @@ static ikb_err_t open_shelf_book_ex(wra_ctx_t *ctx, uint32_t shelf_idx,
     doc->pending_cloud_verified = pend_ver;
     if (opts->pending_prog != NULL) {
         doc->pending_cloud_prog = *opts->pending_prog;
+    } else if (has_pend_prog) {
+        doc->pending_cloud_prog = ctx->ui_cprog;
     }
     doc->initial_pos_cb_pending = opts->suppress_init_nav;
     doc->opened_explicit_pos    = opts->explicit_pos && !opts->suppress_init_nav;
@@ -3795,83 +4158,151 @@ static ikb_err_t open_shelf_book(wra_ctx_t *ctx, uint32_t shelf_idx,
     return open_shelf_book_ex(ctx, shelf_idx, &opts);
 }
 
-/* Shared active-chapter ready notifier used by BOTH wra_on_poll and wra_resume!
- * NEVER calls open_shelf_book(); uses notify_chapter_ready_at when a pending
- * UTF-16 anchor is still active for this exact chapter. */
+/* Shared active-chapter ready notifier used by wra_on_poll, wra_resume, and
+ * WRA_ACT_RETRY_RELOAD. Preserves pending restore anchor across transient
+ * conversion, save, or host reload failures (P1-3). */
 static void wra_notify_active_chapter_ready(wra_ctx_t *ctx, wra_doc_t *doc,
                                             uint32_t chapter_uid) {
-    if (ctx == NULL || doc == NULL || doc->detached || doc->host_doc_gen == 0ull) {
+    if (ctx == NULL || doc == NULL || doc->detached
+        || doc->host_doc_gen == 0ull || doc->cur_uid != chapter_uid) {
         return;
     }
+    if (ctx->host.active_doc_generation != NULL) {
+        uint64_t live_gen = ctx->host.active_doc_generation(ctx->host.host_ctx);
+        if (live_gen == 0ull || live_gen != doc->host_doc_gen) {
+            return;
+        }
+    }
+
     doc->last_notify_uid     = chapter_uid;
     doc->last_notify_updated = false;
     free_doc_cached_view(ctx, doc);
 
-    if (doc->pending_restore_active && doc->pending_utf16_units >= 0
+    if (!doc->user_navigated
+        && doc->pending_restore_active
+        && doc->pending_utf16_units >= 0
         && doc->pending_utf16_uid == chapter_uid) {
         int32_t       want_u16     = doc->pending_utf16_units;
         bool          was_verified = doc->pending_cloud_verified;
         wr_progress_t vprog        = doc->pending_cloud_prog;
-        cancel_pending_restore(doc);
 
+        /* Step A: Convert UTF-16 -> UTF-8 (or confirm chapter ready for u16 == 0). */
         uint32_t resolved_u8 = 0u;
-        wr_err_t crc = WR_OK;
-        if (want_u16 > 0) {
-            crc = WR_ERR_STORAGE;
-            wra_mutex_lock(&ctx->client_lock);
+        wr_err_t crc         = WR_ERR_STORAGE;
+        wra_mutex_lock(&ctx->client_lock);
+        if (ctx->client != NULL) {
             void *stok = NULL;
             if (wra_storage_begin(ctx, &stok)) {
-                crc = wr_ikb_chapter_utf16_to_utf8(ctx->client, &doc->book,
-                                                   (int32_t)chapter_uid,
-                                                   want_u16, &resolved_u8);
+                if (want_u16 > 0) {
+                    crc = wr_ikb_chapter_utf16_to_utf8(ctx->client, &doc->book,
+                                                       (int32_t)chapter_uid,
+                                                       want_u16, &resolved_u8);
+                } else {
+                    memset(&ctx->ui_res, 0, sizeof(ctx->ui_res));
+                    crc = wr_ikb_resolve_chapter(ctx->client, &doc->book,
+                                                 (int32_t)chapter_uid, &ctx->ui_res);
+                    if (crc == WR_OK && !wr_ikc_resolved_is_ready(&ctx->ui_res)) {
+                        crc = WR_ERR_STORAGE;
+                    }
+                    resolved_u8 = 0u;
+                }
                 wra_storage_end(ctx, stok);
             }
-            wra_mutex_unlock(&ctx->client_lock);
+        }
+        wra_mutex_unlock(&ctx->client_lock);
+
+        if (crc != WR_OK) {
+            snprintf(ctx->status_buf, sizeof(ctx->status_buf),
+                     "恢复阅读位置失败 (%s)，请重试加载", wr_err_str(crc));
+            return;
         }
 
-        if (crc == WR_OK) {
-            if (was_verified && ctx->client != NULL) {
-                uint32_t ch_idx = 0u;
-                (void)rd_source_weread_find_uid(doc->src, chapter_uid, &ch_idx);
-                uint32_t ch_tot = rd_source_weread_count(doc->src);
-                build_adopted_local_pos(ctx, chapter_uid, resolved_u8, ch_idx, ch_tot,
-                                        vprog.updated, &ctx->ui_lpos);
-                wra_mutex_lock(&ctx->client_lock);
-                void *stok = NULL;
-                if (wra_storage_begin(ctx, &stok)) {
-                    if (wr_sync_adopt_cloud(ctx->client, doc->book.book_id,
-                                            doc->book.version, &ctx->ui_lpos,
-                                            &vprog, &ctx->ui_sync_rec) == WR_OK) {
-                        if (doc->shelf_idx < ctx->shelf_count
+        /* Step B: Persist adopted local position for verified cloud target. */
+        if (was_verified && ctx->client != NULL) {
+            uint32_t ch_idx = 0u;
+            (void)rd_source_weread_find_uid(doc->src, chapter_uid, &ch_idx);
+            uint32_t ch_tot = rd_source_weread_count(doc->src);
+            build_adopted_local_pos(ctx, chapter_uid, resolved_u8, ch_idx, ch_tot,
+                                    vprog.updated, &ctx->ui_lpos);
+
+            wr_err_t arc = WR_ERR_STORAGE;
+            bool same_acc = false;
+            wra_mutex_lock(&ctx->client_lock);
+            if (ctx->client != NULL && wr_client_is_logged_in(ctx->client)) {
+                wr_client_get_session(ctx->client, &ctx->ui_sess);
+                same_acc = (doc->account_vid[0] == '\0'
+                            || strcmp(ctx->ui_sess.vid, doc->account_vid) == 0);
+                if (same_acc) {
+                    void *stok = NULL;
+                    if (wra_storage_begin(ctx, &stok)) {
+                        arc = wr_sync_adopt_cloud(ctx->client, doc->book.book_id,
+                                                  doc->book.version, &ctx->ui_lpos,
+                                                  &vprog, &ctx->ui_sync_rec);
+                        if (arc == WR_OK
+                            && doc->shelf_idx < ctx->shelf_count
                             && strcmp(ctx->shelf[doc->shelf_idx].book.book_id,
                                       doc->book.book_id) == 0) {
                             ctx->shelf[doc->shelf_idx].local_pos     = ctx->ui_sync_rec.local;
                             ctx->shelf[doc->shelf_idx].has_local_pos = true;
                         }
+                        wra_storage_end(ctx, stok);
                     }
-                    wra_storage_end(ctx, stok);
+                } else {
+                    arc = WR_ERR_ABORTED;
                 }
-                wra_mutex_unlock(&ctx->client_lock);
+            } else {
+                arc = WR_ERR_ABORTED;
             }
+            wra_mutex_unlock(&ctx->client_lock);
 
-            doc->suppress_reload_nav = true;
-            if (ctx->host.notify_chapter_ready_at != NULL) {
-                ctx->host.notify_chapter_ready_at(ctx->host.host_ctx,
-                                                  doc->host_doc_gen,
-                                                  chapter_uid, resolved_u8);
-            } else if (ctx->host.notify_chapter_ready != NULL) {
-                ctx->host.notify_chapter_ready(ctx->host.host_ctx,
-                                               doc->host_doc_gen,
-                                               chapter_uid);
+            if (arc == WR_ERR_ABORTED) {
+                cancel_pending_restore(doc);
+                return;
             }
-            doc->suppress_reload_nav = false;
-            return;
+            if (arc != WR_OK) {
+                snprintf(ctx->status_buf, sizeof(ctx->status_buf),
+                         "保存云端位置失败 (%s)，请重试加载", wr_err_str(arc));
+                return;
+            }
         }
+
+        /* Step C: Confirm host reload before clearing pending_restore_*! */
+        ikb_err_t rrc = IKB_ERR_UNSUPPORTED;
+        doc->suppress_reload_nav = true;
+        if (ctx->host.notify_chapter_ready_at != NULL) {
+            rrc = ctx->host.notify_chapter_ready_at(ctx->host.host_ctx,
+                                                    doc->host_doc_gen,
+                                                    chapter_uid, resolved_u8);
+        } else if (ctx->host.notify_chapter_ready != NULL) {
+            rrc = ctx->host.notify_chapter_ready(ctx->host.host_ctx,
+                                                 doc->host_doc_gen,
+                                                 chapter_uid);
+        }
+        doc->suppress_reload_nav = false;
+
+        if (rrc == IKB_OK) {
+            cancel_pending_restore(doc);
+            doc->cur_chapter_missing  = false;
+            doc->last_pos.chapter_uid = chapter_uid;
+            doc->last_pos.text_offset = resolved_u8;
+        } else if (rrc == IKB_ERR_ABORTED) {
+            cancel_pending_restore(doc);
+        } else {
+            snprintf(ctx->status_buf, sizeof(ctx->status_buf),
+                     "%s", "重载章节失败，请重试加载");
+        }
+        return;
     }
 
     if (ctx->host.notify_chapter_ready != NULL) {
-        ctx->host.notify_chapter_ready(ctx->host.host_ctx,
-                                       doc->host_doc_gen, chapter_uid);
+        doc->suppress_reload_nav = true;
+        ikb_err_t rrc = ctx->host.notify_chapter_ready(ctx->host.host_ctx,
+                                                       doc->host_doc_gen,
+                                                       chapter_uid);
+        doc->suppress_reload_nav = false;
+        if (rrc == IKB_OK) {
+            doc->cur_chapter_missing = false;
+        }
     }
 }
 
@@ -3932,11 +4363,20 @@ static bool wra_get_catalog_item(void *raw_ctx, uint32_t item_idx, ibr_list_item
 }
 
 static ikb_err_t wra_init(void **out_ctx, const ibr_host_t *host) {
-    if (out_ctx == NULL || host == NULL || host->pal == NULL
-        || host->pal->fast_alloc.alloc == NULL || host->pal->fast_alloc.free == NULL) {
+    if (out_ctx == NULL) {
         return IKB_ERR_INVALID_ARG;
     }
     *out_ctx = NULL;
+    if (host == NULL
+        || host->api_version < IBR_PROVIDER_API_V2
+        || host->struct_size < (uint32_t)sizeof(ibr_host_t)) {
+        return IKB_ERR_UNSUPPORTED;
+    }
+    if (host->pal == NULL
+        || host->pal->fast_alloc.alloc == NULL
+        || host->pal->fast_alloc.free == NULL) {
+        return IKB_ERR_INVALID_ARG;
+    }
 
     wra_ctx_t *ctx = (wra_ctx_t *)wra_fast_alloc(host, sizeof(*ctx));
     if (ctx == NULL) {
@@ -3990,6 +4430,7 @@ static ikb_err_t wra_init(void **out_ctx, const ibr_host_t *host) {
     if (ctx->http_backend != NULL && ctx->http_backend->create_ctx != NULL) {
         ctx->http_backend_ctx = ctx->http_backend->create_ctx();
     }
+    wra_set_backend_cancelled(ctx, false);
 
     ctx->builtin_hal.ctx          = ctx;
     ctx->builtin_hal.http_request = wra_hal_http_request;
@@ -4055,6 +4496,8 @@ static void wra_suspend(void *raw_ctx) {
     ctx->online_epoch++;
     ctx->qr_polling          = false;
     ctx->shelf_sync_inflight = false;
+    ctx->pending_login_epoch = 0ull;
+    memset(&ctx->pending_login_sess, 0, sizeof(ctx->pending_login_sess));
     wra_mutex_unlock(&ctx->job_lock);
 
     wra_set_backend_cancelled(ctx, true);
@@ -4137,12 +4580,16 @@ static void wra_resume(void *raw_ctx) {
                               doc->account_vid, &doc->book, ch, doc->cur_uid);
         }
     } else {
+        doc->last_notify_uid     = doc->cur_uid;
+        doc->last_notify_updated = false;
         rd_source_weread_set_chapter_error(doc->src, doc->cur_uid,
                                            rd_source_weread_map_wr_err(rc));
+        snprintf(ctx->status_buf, sizeof(ctx->status_buf),
+                 "恢复检查失败 (%s)，请重试加载", wr_err_str(rc));
     }
 }
 
-static void wra_shutdown(void *raw_ctx) {
+static void wra_prepare_shutdown(void *raw_ctx) {
     wra_ctx_t *ctx = (wra_ctx_t *)raw_ctx;
     if (ctx == NULL) {
         return;
@@ -4155,9 +4602,20 @@ static void wra_shutdown(void *raw_ctx) {
     ctx->online_epoch++;
     ctx->qr_polling          = false;
     ctx->shelf_sync_inflight = false;
+    ctx->pending_login_epoch = 0ull;
+    memset(&ctx->pending_login_sess, 0, sizeof(ctx->pending_login_sess));
     wra_mutex_unlock(&ctx->job_lock);
 
     wra_set_backend_cancelled(ctx, true);
+}
+
+static void wra_shutdown(void *raw_ctx) {
+    wra_ctx_t *ctx = (wra_ctx_t *)raw_ctx;
+    if (ctx == NULL) {
+        return;
+    }
+
+    wra_prepare_shutdown(ctx);
     wra_wait_pal_idle(ctx);
     wra_clear_comp_ring(ctx);
     destroy_all_docs_for_shutdown(ctx);
@@ -4309,6 +4767,58 @@ static ikb_err_t wra_on_select_item(void *raw_ctx, uint32_t item_idx) {
     if (item_idx >= ctx->shelf_count) {
         return IKB_ERR_NOT_FOUND;
     }
+
+    /* P1-1: When returning to a book with a non-dismissed deferred sync conflict
+     * whose disk .wrq is still pending & blocked, promote it to the conflict modal. */
+    if (ctx->client != NULL) {
+        bool logged = false;
+        wra_mutex_lock(&ctx->client_lock);
+        logged = wr_client_is_logged_in(ctx->client);
+        if (logged) {
+            wr_client_get_session(ctx->client, &ctx->ui_sess);
+        }
+        wra_mutex_unlock(&ctx->client_lock);
+
+        if (logged) {
+            const wr_book_t *sb = &ctx->shelf[item_idx].book;
+            wra_deferred_conflict_t *dc = find_deferred_conflict(
+                ctx, ctx->ui_sess.vid, sb->book_id, sb->version);
+            if (dc != NULL && !dc->dismissed_once) {
+                bool still_blocked = false;
+                wra_mutex_lock(&ctx->client_lock);
+                void *stok = NULL;
+                if (wra_storage_begin(ctx, &stok)) {
+                    if (wr_sync_load_record(ctx->client, sb->book_id, sb->version,
+                                            &ctx->ui_sync_rec) == WR_OK
+                        && ctx->ui_sync_rec.pending && ctx->ui_sync_rec.blocked) {
+                        still_blocked = true;
+                        dc->local_rec = ctx->ui_sync_rec;
+                    }
+                    wra_storage_end(ctx, stok);
+                }
+                wra_mutex_unlock(&ctx->client_lock);
+
+                if (still_blocked) {
+                    wra_conflict_return_t ret;
+                    memset(&ret, 0, sizeof(ret));
+                    ret.return_screen       = WRA_SCREEN_READER;
+                    ret.return_has_book     = true;
+                    ret.return_shelf_idx    = item_idx;
+                    ret.return_book_id      = sb->book_id;
+                    ret.return_book_version = sb->version;
+                    if (!dc->local_rec.local_unresolved && dc->local_rec.local.uid >= 0) {
+                        ret.return_pos.chapter_uid = (uint32_t)dc->local_rec.local.uid;
+                        ret.return_pos.text_offset = dc->local_rec.local.offset;
+                    }
+                    present_conflict_modal(ctx, item_idx, dc->account_vid, sb,
+                                           &dc->local_rec, &dc->observed_cloud, &ret);
+                    return IKB_OK;
+                }
+                remove_deferred_conflict(ctx, ctx->ui_sess.vid, sb->book_id, sb->version);
+            }
+        }
+    }
+
     rd_position_t dummy = { 0u, 0u };
     ikb_err_t err = open_shelf_book(ctx, item_idx, false, dummy);
     if (err == IKB_OK && ctx->host.request_redraw != NULL) {
@@ -4493,6 +5003,8 @@ static void perform_local_logout_and_reset(wra_ctx_t *ctx, const char *modal_msg
     ctx->online_epoch++;
     ctx->qr_polling          = false;
     ctx->shelf_sync_inflight = false;
+    ctx->pending_login_epoch = 0ull;
+    memset(&ctx->pending_login_sess, 0, sizeof(ctx->pending_login_sess));
     wra_mutex_unlock(&ctx->job_lock);
 
     detach_active_doc(ctx);
@@ -4515,7 +5027,7 @@ static void perform_local_logout_and_reset(wra_ctx_t *ctx, const char *modal_msg
 
     wra_large_free(&ctx->host, ctx->qr_bmp.pixels);
     memset(&ctx->qr_bmp, 0, sizeof(ctx->qr_bmp));
-    ctx->conflict_active = false;
+    clear_all_deferred_conflicts(ctx);
     free_catalog_items(ctx);
     free_shelf_items(ctx);
     ctx->screen = WRA_SCREEN_AUTH_MODAL;
@@ -4528,9 +5040,11 @@ static void perform_local_logout_and_reset(wra_ctx_t *ctx, const char *modal_msg
 static ikb_err_t handle_login_start(wra_ctx_t *ctx) {
     wra_mutex_lock(&ctx->job_lock);
     ctx->online_epoch++;
-    uint64_t epoch       = ctx->online_epoch;
-    ctx->qr_polling      = false;
-    ctx->qr_online_epoch = epoch;
+    uint64_t epoch           = ctx->online_epoch;
+    ctx->qr_polling          = false;
+    ctx->qr_online_epoch     = epoch;
+    ctx->pending_login_epoch = 0ull;
+    memset(&ctx->pending_login_sess, 0, sizeof(ctx->pending_login_sess));
     wra_mutex_unlock(&ctx->job_lock);
 
     wra_drain_cancel_transport(ctx);
@@ -4574,7 +5088,9 @@ static ikb_err_t handle_login_start(wra_ctx_t *ctx) {
 static ikb_err_t handle_login_cancel(wra_ctx_t *ctx) {
     wra_mutex_lock(&ctx->job_lock);
     ctx->online_epoch++;
-    ctx->qr_polling = false;
+    ctx->qr_polling          = false;
+    ctx->pending_login_epoch = 0ull;
+    memset(&ctx->pending_login_sess, 0, sizeof(ctx->pending_login_sess));
     wra_mutex_unlock(&ctx->job_lock);
 
     wra_drain_cancel_transport(ctx);
@@ -4596,16 +5112,43 @@ static ikb_err_t handle_login_cancel(wra_ctx_t *ctx) {
     return IKB_OK;
 }
 
-static uint32_t find_shelf_idx_by_book_id(const wra_ctx_t *ctx, const char *book_id) {
-    if (ctx == NULL || book_id == NULL) {
-        return UINT32_MAX;
+static void restore_conflict_return_context(wra_ctx_t *ctx) {
+    wra_screen_t ret_screen = ctx->conflict_return_screen;
+    if (ret_screen == WRA_SCREEN_CONFLICT_MODAL) {
+        ret_screen = WRA_SCREEN_SHELF;
     }
-    for (uint32_t i = 0u; i < ctx->shelf_count; i++) {
-        if (strcmp(ctx->shelf[i].book.book_id, book_id) == 0) {
-            return i;
+
+    if (ret_screen == WRA_SCREEN_READER && ctx->conflict_return_has_book
+        && ctx->conflict_return_book_id[0] != '\0') {
+        uint32_t rsidx = ctx->conflict_return_shelf_idx;
+        if (rsidx >= ctx->shelf_count
+            || strcmp(ctx->shelf[rsidx].book.book_id, ctx->conflict_return_book_id) != 0) {
+            rsidx = find_shelf_idx_by_book_id(ctx, ctx->conflict_return_book_id);
         }
+        if (rsidx < ctx->shelf_count
+            && ctx->shelf[rsidx].book.version == ctx->conflict_return_book_version) {
+            wra_open_opts_t opts;
+            memset(&opts, 0, sizeof(opts));
+            if (ctx->conflict_return_pos.chapter_uid != 0u) {
+                opts.explicit_pos = true;
+                opts.target_pos   = ctx->conflict_return_pos;
+            }
+            opts.fetch_cloud       = false;
+            opts.suppress_init_nav = true;
+            opts.pending_u16       = -1;
+            if (open_shelf_book_ex(ctx, rsidx, &opts) == IKB_OK) {
+                return;
+            }
+        }
+        ctx->screen = WRA_SCREEN_SHELF;
+        update_shelf_status_text(ctx);
+        return;
     }
-    return UINT32_MAX;
+
+    ctx->screen = ret_screen;
+    if (ctx->screen == WRA_SCREEN_SHELF) {
+        update_shelf_status_text(ctx);
+    }
 }
 
 static ikb_err_t handle_conflict_action(wra_ctx_t *ctx, uint32_t action_id) {
@@ -4613,33 +5156,57 @@ static ikb_err_t handle_conflict_action(wra_ctx_t *ctx, uint32_t action_id) {
         return IKB_OK;
     }
 
+    bool logged_in      = false;
+    bool stale_conflict = false;
+    wra_mutex_lock(&ctx->client_lock);
+    if (ctx->client != NULL && wr_client_is_logged_in(ctx->client)) {
+        wr_client_get_session(ctx->client, &ctx->ui_sess);
+        logged_in = true;
+        if (ctx->conflict_account_vid[0] != '\0'
+            && strcmp(ctx->ui_sess.vid, ctx->conflict_account_vid) != 0) {
+            stale_conflict = true;
+        }
+    } else {
+        stale_conflict = true;
+    }
+    wra_mutex_unlock(&ctx->client_lock);
+
     uint32_t sidx = ctx->conflict_shelf_idx;
     if (sidx >= ctx->shelf_count
         || strcmp(ctx->shelf[sidx].book.book_id, ctx->conflict_book.book_id) != 0) {
         sidx = find_shelf_idx_by_book_id(ctx, ctx->conflict_book.book_id);
     }
-    wra_screen_t ret_screen = ctx->conflict_return_screen;
-    if (ret_screen == WRA_SCREEN_CONFLICT_MODAL) {
-        ret_screen = WRA_SCREEN_SHELF;
+    if (!stale_conflict && sidx < ctx->shelf_count
+        && ctx->shelf[sidx].book.version != ctx->conflict_book.version) {
+        stale_conflict = true;
+    }
+
+    if (stale_conflict) {
+        remove_deferred_conflict(ctx, ctx->conflict_account_vid,
+                                 ctx->conflict_book.book_id,
+                                 ctx->conflict_book.version);
+        ctx->conflict_active = false;
+        if (!logged_in) {
+            ctx->screen = WRA_SCREEN_AUTH_MODAL;
+        } else {
+            restore_conflict_return_context(ctx);
+        }
+        snprintf(ctx->status_buf, sizeof(ctx->status_buf),
+                 "%s", "账号或书籍版本已变更，已忽略过期冲突");
+        if (ctx->host.request_redraw != NULL) {
+            ctx->host.request_redraw(ctx->host.host_ctx);
+        }
+        return IKB_OK;
     }
 
     if (action_id == WRA_ACT_CONFLICT_DISMISS) {
+        upsert_deferred_conflict(ctx, ctx->conflict_account_vid,
+                                 &ctx->conflict_book,
+                                 &ctx->conflict_local_rec,
+                                 &ctx->conflict_observed_cloud,
+                                 true, true);
         ctx->conflict_active = false;
-        if (ret_screen == WRA_SCREEN_READER && sidx < ctx->shelf_count) {
-            wra_open_opts_t opts;
-            memset(&opts, 0, sizeof(opts));
-            opts.explicit_pos        = true;
-            opts.target_pos.chapter_uid = (uint32_t)ctx->conflict_local_rec.local.uid;
-            opts.target_pos.text_offset = ctx->conflict_local_rec.local.offset;
-            opts.fetch_cloud         = false;
-            opts.suppress_init_nav   = true;
-            opts.pending_u16         = -1;
-            if (open_shelf_book_ex(ctx, sidx, &opts) != IKB_OK) {
-                ctx->screen = WRA_SCREEN_SHELF;
-            }
-        } else {
-            ctx->screen = ret_screen;
-        }
+        restore_conflict_return_context(ctx);
         snprintf(ctx->status_buf, sizeof(ctx->status_buf),
                  "%s", "已暂存进度冲突，稍后可点击同步处理");
         if (ctx->host.request_redraw != NULL) {
@@ -4710,6 +5277,11 @@ static ikb_err_t handle_conflict_action(wra_ctx_t *ctx, uint32_t action_id) {
         }
         wra_mutex_unlock(&ctx->client_lock);
 
+        if (rrc == WR_OK) {
+            remove_deferred_conflict(ctx, ctx->conflict_account_vid,
+                                     ctx->conflict_book.book_id,
+                                     ctx->conflict_book.version);
+        }
         ctx->conflict_active = false;
         if (rrc == WR_OK && sidx < ctx->shelf_count) {
             wra_open_opts_t opts;
@@ -4754,22 +5326,13 @@ static ikb_err_t handle_conflict_action(wra_ctx_t *ctx, uint32_t action_id) {
         }
         wra_mutex_unlock(&ctx->client_lock);
 
-        ctx->conflict_active = false;
-        if (ret_screen == WRA_SCREEN_READER && sidx < ctx->shelf_count) {
-            wra_open_opts_t opts;
-            memset(&opts, 0, sizeof(opts));
-            opts.explicit_pos           = true;
-            opts.target_pos.chapter_uid = (uint32_t)ctx->conflict_local_rec.local.uid;
-            opts.target_pos.text_offset = ctx->conflict_local_rec.local.offset;
-            opts.fetch_cloud            = false;
-            opts.suppress_init_nav      = true;
-            opts.pending_u16            = -1;
-            if (open_shelf_book_ex(ctx, sidx, &opts) != IKB_OK) {
-                ctx->screen = WRA_SCREEN_SHELF;
-            }
-        } else {
-            ctx->screen = ret_screen;
+        if (rrc == WR_OK) {
+            remove_deferred_conflict(ctx, ctx->conflict_account_vid,
+                                     ctx->conflict_book.book_id,
+                                     ctx->conflict_book.version);
         }
+        ctx->conflict_active = false;
+        restore_conflict_return_context(ctx);
 
         if (rrc == WR_OK && wra_is_online(ctx) && ctx->http_backend != NULL) {
             submit_reader_job(ctx, WRA_JOB_PUSH_SYNC, 0ull,
@@ -4902,6 +5465,13 @@ static ikb_err_t wra_on_action(void *raw_ctx, uint32_t action_id) {
         || (action_id == WRA_ACT_REFRESH && ctx->screen == WRA_SCREEN_READER)) {
         wra_doc_t *doc = ctx->active_doc;
         if (doc != NULL && !doc->detached && doc->host_doc_gen != 0ull) {
+            uint64_t live_gen = doc->host_doc_gen;
+            if (ctx->host.active_doc_generation != NULL) {
+                live_gen = ctx->host.active_doc_generation(ctx->host.host_ctx);
+            }
+            if (live_gen == 0ull || live_gen != doc->host_doc_gen) {
+                return IKB_OK;
+            }
             uint32_t target_uid = (doc->last_notify_uid != 0u)
                                 ? doc->last_notify_uid
                                 : doc->cur_uid;
@@ -4912,21 +5482,26 @@ static ikb_err_t wra_on_action(void *raw_ctx, uint32_t action_id) {
             if (is_cur || doc->cached_view_uid == target_uid) {
                 free_doc_cached_view(ctx, doc);
             }
-            if (!doc->last_notify_updated && is_cur && doc->pending_restore_active) {
+            if (!doc->last_notify_updated && is_cur
+                && !doc->user_navigated && doc->pending_restore_active) {
                 wra_notify_active_chapter_ready(ctx, doc, target_uid);
             } else {
+                ikb_err_t rrc = IKB_OK;
                 if (is_cur) {
                     doc->suppress_reload_nav = true;
                 }
                 if (doc->last_notify_updated && ctx->host.notify_chapter_updated != NULL) {
-                    ctx->host.notify_chapter_updated(ctx->host.host_ctx,
-                                                     doc->host_doc_gen, target_uid);
+                    rrc = ctx->host.notify_chapter_updated(ctx->host.host_ctx,
+                                                           doc->host_doc_gen, target_uid);
                 } else if (ctx->host.notify_chapter_ready != NULL) {
-                    ctx->host.notify_chapter_ready(ctx->host.host_ctx,
-                                                   doc->host_doc_gen, target_uid);
+                    rrc = ctx->host.notify_chapter_ready(ctx->host.host_ctx,
+                                                         doc->host_doc_gen, target_uid);
                 }
                 if (is_cur) {
                     doc->suppress_reload_nav = false;
+                    if (rrc == IKB_OK) {
+                        doc->cur_chapter_missing = false;
+                    }
                 }
             }
             if (ctx->host.request_redraw != NULL) {
@@ -5229,60 +5804,77 @@ static void poll_handle_sync_comp(wra_ctx_t *ctx, const wra_completion_t *rec,
     }
 
     if (rec->kind == WRA_COMP_SYNC_CONFLICT) {
+        const char *eff_vid = (rec->account_vid[0] != '\0')
+                            ? rec->account_vid
+                            : ctx->ui_sess.vid;
         uint32_t sidx = UINT32_MAX;
         if (ctx->active_doc != NULL && !ctx->active_doc->detached
-            && strcmp(ctx->active_doc->book.book_id, rec->u.conflict.book_id) == 0) {
-            sidx               = ctx->active_doc->shelf_idx;
-            ctx->conflict_book = ctx->active_doc->book;
+            && strcmp(ctx->active_doc->book.book_id, rec->u.conflict.book_id) == 0
+            && ctx->active_doc->book.version == rec->u.conflict.version
+            && strcmp(ctx->active_doc->account_vid, eff_vid) == 0) {
+            sidx         = ctx->active_doc->shelf_idx;
+            ctx->ui_book = ctx->active_doc->book;
         } else {
             sidx = find_shelf_idx_by_book_id(ctx, rec->u.conflict.book_id);
             if (sidx < ctx->shelf_count) {
-                ctx->conflict_book = ctx->shelf[sidx].book;
+                if (ctx->shelf[sidx].book.version != rec->u.conflict.version) {
+                    ctx->stats.stale_notifications_dropped++;
+                    return;
+                }
+                ctx->ui_book = ctx->shelf[sidx].book;
             } else {
-                memset(&ctx->conflict_book, 0, sizeof(ctx->conflict_book));
-                wra_copy_str(ctx->conflict_book.book_id,
-                             sizeof(ctx->conflict_book.book_id),
+                memset(&ctx->ui_book, 0, sizeof(ctx->ui_book));
+                wra_copy_str(ctx->ui_book.book_id,
+                             sizeof(ctx->ui_book.book_id),
                              rec->u.conflict.book_id);
-                ctx->conflict_book.version = rec->u.conflict.version;
-                ctx->conflict_book.format  = WR_FORMAT_EPUB;
+                ctx->ui_book.version = rec->u.conflict.version;
+                ctx->ui_book.format  = WR_FORMAT_EPUB;
             }
         }
 
-        if (ctx->screen != WRA_SCREEN_CONFLICT_MODAL) {
-            ctx->conflict_return_screen = ctx->screen;
-        }
-        ctx->conflict_shelf_idx      = sidx;
-        wra_copy_str(ctx->conflict_account_vid, sizeof(ctx->conflict_account_vid),
-                     rec->account_vid);
-        ctx->conflict_local_rec      = rec->u.conflict.local_rec;
-        ctx->conflict_observed_cloud = rec->u.conflict.observed;
-        ctx->conflict_active         = true;
+        /* P1-1: Never hijack or close an unrelated active reading session (Book B)
+         * or clobber a different active conflict modal; defer until returning to Book A. */
+        bool reading_other_book = (ctx->screen == WRA_SCREEN_READER
+                                   && ctx->active_doc != NULL
+                                   && !ctx->active_doc->detached
+                                   && (strcmp(ctx->active_doc->book.book_id,
+                                              rec->u.conflict.book_id) != 0
+                                       || ctx->active_doc->book.version != rec->u.conflict.version
+                                       || strcmp(ctx->active_doc->account_vid, eff_vid) != 0));
+        bool other_modal_active = (ctx->screen == WRA_SCREEN_CONFLICT_MODAL
+                                   && ctx->conflict_active
+                                   && (strcmp(ctx->conflict_book.book_id,
+                                              rec->u.conflict.book_id) != 0
+                                       || ctx->conflict_book.version != rec->u.conflict.version
+                                       || strcmp(ctx->conflict_account_vid, eff_vid) != 0));
 
-        const char *bname = (ctx->conflict_book.title[0] != '\0')
-                          ? ctx->conflict_book.title
-                          : ctx->conflict_book.book_id;
-        if (ctx->conflict_observed_cloud.present) {
-            snprintf(ctx->conflict_body, sizeof(ctx->conflict_body),
-                     "《%s》检测到多端阅读进度冲突：本地第 %ld 章(偏移 %ld)，"
-                     "云端第 %ld 章(偏移 %ld)。请选择处理方式：",
-                     bname,
-                     (long)ctx->conflict_local_rec.chapter_idx,
-                     (long)ctx->conflict_local_rec.units,
-                     (long)ctx->conflict_observed_cloud.chapter_idx,
-                     (long)ctx->conflict_observed_cloud.chapter_offset);
-        } else {
-            snprintf(ctx->conflict_body, sizeof(ctx->conflict_body),
-                     "《%s》云端进度与本地基线不一致：本地第 %ld 章(偏移 %ld)，"
-                     "云端暂无记录。请选择处理方式：",
-                     bname,
-                     (long)ctx->conflict_local_rec.chapter_idx,
-                     (long)ctx->conflict_local_rec.units);
+        if (reading_other_book || other_modal_active) {
+            upsert_deferred_conflict(ctx, eff_vid, &ctx->ui_book,
+                                     &rec->u.conflict.local_rec,
+                                     &rec->u.conflict.observed,
+                                     true, false);
+            return;
         }
 
-        ctx->screen = WRA_SCREEN_CONFLICT_MODAL;
-        if (ctx->host.request_redraw != NULL) {
-            ctx->host.request_redraw(ctx->host.host_ctx);
+        wra_conflict_return_t ret;
+        memset(&ret, 0, sizeof(ret));
+        ret.return_screen = ctx->screen;
+        if (ctx->screen == WRA_SCREEN_READER && ctx->active_doc != NULL
+            && !ctx->active_doc->detached) {
+            ret.return_has_book     = true;
+            ret.return_shelf_idx    = ctx->active_doc->shelf_idx;
+            ret.return_book_id      = ctx->active_doc->book.book_id;
+            ret.return_book_version = ctx->active_doc->book.version;
+            ret.return_pos          = ctx->active_doc->last_pos;
         }
+
+        upsert_deferred_conflict(ctx, eff_vid, &ctx->ui_book,
+                                 &rec->u.conflict.local_rec,
+                                 &rec->u.conflict.observed,
+                                 true, false);
+        present_conflict_modal(ctx, sidx, eff_vid, &ctx->ui_book,
+                               &rec->u.conflict.local_rec,
+                               &rec->u.conflict.observed, &ret);
     }
 }
 
@@ -5306,6 +5898,7 @@ static void poll_handle_cloud_progress(wra_ctx_t *ctx, wra_doc_t *doc,
     bool     cloud_newer = false;
     bool     same_local  = false;
     bool     ch_ready    = false;
+    wr_err_t adopt_rc    = WR_OK;
     uint32_t resolved_u8 = 0u;
 
     wra_mutex_lock(&ctx->client_lock);
@@ -5323,7 +5916,8 @@ static void poll_handle_cloud_progress(wra_ctx_t *ctx, wra_doc_t *doc,
         if (!wrq_pending) {
             int32_t local_units = -1;
             if (has_local) {
-                if (has_wrq && wr_sync_same_anchor(&ctx->ui_sync_rec.local, &ctx->ui_lpos)) {
+                if (has_wrq && !ctx->ui_sync_rec.local_unresolved
+                    && wr_sync_same_anchor(&ctx->ui_sync_rec.local, &ctx->ui_lpos)) {
                     local_units = ctx->ui_sync_rec.units;
                 } else if (wr_ikb_chapter_utf8_to_utf16(ctx->client, &doc->book,
                                                         ctx->ui_lpos.uid,
@@ -5360,9 +5954,10 @@ static void poll_handle_cloud_progress(wra_ctx_t *ctx, wra_doc_t *doc,
                     build_adopted_local_pos(ctx, (uint32_t)vc->chapter_uid,
                                             resolved_u8, target_ch_idx, ch_total,
                                             vc->updated, &ctx->ui_lpos);
-                    if (wr_sync_adopt_cloud(ctx->client, doc->book.book_id,
-                                            doc->book.version, &ctx->ui_lpos,
-                                            vc, &ctx->ui_sync_rec) == WR_OK
+                    adopt_rc = wr_sync_adopt_cloud(ctx->client, doc->book.book_id,
+                                                   doc->book.version, &ctx->ui_lpos,
+                                                   vc, &ctx->ui_sync_rec);
+                    if (adopt_rc == WR_OK
                         && doc->shelf_idx < ctx->shelf_count
                         && strcmp(ctx->shelf[doc->shelf_idx].book.book_id,
                                   doc->book.book_id) == 0) {
@@ -5370,9 +5965,9 @@ static void poll_handle_cloud_progress(wra_ctx_t *ctx, wra_doc_t *doc,
                         ctx->shelf[doc->shelf_idx].has_local_pos = true;
                     }
                 } else {
-                    (void)wr_sync_adopt_cloud(ctx->client, doc->book.book_id,
-                                              doc->book.version, NULL,
-                                              vc, &ctx->ui_sync_rec);
+                    adopt_rc = wr_sync_adopt_cloud(ctx->client, doc->book.book_id,
+                                                   doc->book.version, NULL,
+                                                   vc, &ctx->ui_sync_rec);
                 }
             } else if (same_local) {
                 (void)wr_sync_adopt_cloud(ctx->client, doc->book.book_id,
@@ -5384,25 +5979,44 @@ static void poll_handle_cloud_progress(wra_ctx_t *ctx, wra_doc_t *doc,
     }
     wra_mutex_unlock(&ctx->client_lock);
 
-    if (wrq_pending || !cloud_newer) {
+    if (wrq_pending || !cloud_newer || adopt_rc == WR_ERR_ABORTED) {
         return;
     }
 
-    if (ch_ready) {
-        cancel_pending_restore(doc);
+    if (ch_ready && adopt_rc == WR_OK) {
         if ((uint32_t)vc->chapter_uid == doc->cur_uid) {
             free_doc_cached_view(ctx, doc);
+            doc->last_notify_uid     = doc->cur_uid;
+            doc->last_notify_updated = false;
             doc->suppress_reload_nav = true;
+            ikb_err_t rrc = IKB_ERR_UNSUPPORTED;
             if (ctx->host.notify_chapter_ready_at != NULL) {
-                ctx->host.notify_chapter_ready_at(ctx->host.host_ctx,
-                                                  doc->host_doc_gen,
-                                                  doc->cur_uid, resolved_u8);
+                rrc = ctx->host.notify_chapter_ready_at(ctx->host.host_ctx,
+                                                        doc->host_doc_gen,
+                                                        doc->cur_uid, resolved_u8);
             } else if (ctx->host.notify_chapter_ready != NULL) {
-                ctx->host.notify_chapter_ready(ctx->host.host_ctx,
-                                               doc->host_doc_gen, doc->cur_uid);
+                rrc = ctx->host.notify_chapter_ready(ctx->host.host_ctx,
+                                                     doc->host_doc_gen, doc->cur_uid);
             }
             doc->suppress_reload_nav = false;
+            if (rrc == IKB_OK) {
+                cancel_pending_restore(doc);
+                doc->cur_chapter_missing  = false;
+                doc->last_pos.chapter_uid = doc->cur_uid;
+                doc->last_pos.text_offset = resolved_u8;
+            } else if (rrc == IKB_ERR_ABORTED) {
+                cancel_pending_restore(doc);
+            } else {
+                doc->pending_restore_active = true;
+                doc->pending_utf16_uid      = (uint32_t)vc->chapter_uid;
+                doc->pending_utf16_units    = vc->chapter_offset;
+                doc->pending_cloud_verified = true;
+                doc->pending_cloud_prog     = *vc;
+                snprintf(ctx->status_buf, sizeof(ctx->status_buf),
+                         "%s", "重载章节失败，请重试加载");
+            }
         } else {
+            cancel_pending_restore(doc);
             wra_open_opts_t opts;
             memset(&opts, 0, sizeof(opts));
             opts.explicit_pos           = true;
@@ -5418,6 +6032,8 @@ static void poll_handle_cloud_progress(wra_ctx_t *ctx, wra_doc_t *doc,
         }
     } else {
         if ((uint32_t)vc->chapter_uid == doc->cur_uid) {
+            doc->last_notify_uid        = doc->cur_uid;
+            doc->last_notify_updated    = false;
             doc->pending_restore_active = true;
             doc->pending_utf16_uid      = (uint32_t)vc->chapter_uid;
             doc->pending_utf16_units    = vc->chapter_offset;
@@ -5571,7 +6187,7 @@ static void wra_on_poll(void *raw_ctx) {
 static const ibr_provider_t k_weread_provider = {
     "weread",
     "微信读书",
-    IBR_PROVIDER_API_V1,
+    IBR_PROVIDER_API_V2,
     wra_init,
     wra_suspend,
     wra_resume,
@@ -5580,7 +6196,9 @@ static const ibr_provider_t k_weread_provider = {
     wra_on_select_item,
     wra_on_action,
     wra_on_back,
-    wra_on_poll
+    wra_on_poll,
+    (uint32_t)sizeof(ibr_provider_t),
+    wra_prepare_shutdown
 };
 
 WRA_API_EXPORT const ibr_provider_t *weread_provider_get(void) {
@@ -5598,6 +6216,8 @@ WRA_API_EXPORT ikb_err_t weread_provider_attach_client(void *provider_ctx, wr_cl
     ctx->online_epoch++;
     ctx->qr_polling          = false;
     ctx->shelf_sync_inflight = false;
+    ctx->pending_login_epoch = 0ull;
+    memset(&ctx->pending_login_sess, 0, sizeof(ctx->pending_login_sess));
     wra_mutex_unlock(&ctx->job_lock);
 
     detach_active_doc(ctx);
@@ -5622,7 +6242,7 @@ WRA_API_EXPORT ikb_err_t weread_provider_attach_client(void *provider_ctx, wr_cl
     bool logged = (ctx->client != NULL && wr_client_is_logged_in(ctx->client));
     wra_mutex_unlock(&ctx->client_lock);
 
-    ctx->conflict_active = false;
+    clear_all_deferred_conflicts(ctx);
     if (logged) {
         reload_shelf_from_disk(ctx);
         ctx->screen = WRA_SCREEN_SHELF;
