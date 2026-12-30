@@ -2,9 +2,9 @@
 
 > 基于 [`libweread`](https://github.com/PseudoPower/libweread) 与 [`ibreader`](https://github.com/PseudoPower/ibreader) 的跨平台纯 C11 微信读书墨水屏客户端及插件库，面向 **ESP32-S31**、**ESP32-S3**、**树莓派（Linux E-Ink）** 与 **macOS / Linux 桌面**。
 
-## 一套业务核心，三种交付形态
+## 一套业务核心，三种交付形态（目标）
 
-本仓库围绕单一纯 C11 内容源状态机 `weread_provider`（`ibr_provider_t`），同时构建三种产物，兼顾「零配置开箱即用体验」与「零重复维护阅读引擎」：
+`weread-app` 同时依赖 `libweread` 和 `ibreader`，负责实现 `rd_source_weread`。三种交付形态共用一个 `weread_provider` 和同一套章节适配逻辑。职责划分与验收场景见[阅读集成设计](docs/reader-integration.md)。
 
 1. **`weread-app` 独立客户端（树莓派 / Linux / 桌面）**：开机直达微信读书扫码与书架，界面中无任何插件配置心智负担；
 2. **`libibr_weread` 动态插件（`.so` / `.dylib`）**：高阶用户可直接放入通用阅读器 `ibreader` 的 `plugins/` 目录，在同一阅读器内聚合本地书架与微信读书；
