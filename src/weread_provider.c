@@ -1482,6 +1482,45 @@ static void free_catalog_items(wra_ctx_t *ctx) {
 }
 
 /* Caller holds ctx->client_lock and active storage transaction. */
+static void flatten_single_line_inplace(char *s) {
+    if (s == NULL) {
+        return;
+    }
+    const unsigned char *r = (const unsigned char *)s;
+    unsigned char *w = (unsigned char *)s;
+    bool prev_sp = true;
+    while (*r != '\0') {
+        bool is_ws = false;
+        size_t adv = 1u;
+        if (*r == '\r' || *r == '\n' || *r == '\t' || *r == ' ') {
+            is_ws = true;
+        } else if (r[0] == 0xC2u && r[1] == 0xA0u) {
+            is_ws = true;
+            adv   = 2u;
+        } else if (r[0] == 0xE2u && r[1] == 0x80u && r[2] >= 0x80u && r[2] <= 0x8Bu) {
+            is_ws = true;
+            adv   = 3u;
+        } else if (r[0] == 0xE3u && r[1] == 0x80u && r[2] == 0x80u) {
+            is_ws = true;
+            adv   = 3u;
+        }
+        if (is_ws) {
+            if (!prev_sp) {
+                *w++    = ' ';
+                prev_sp = true;
+            }
+            r += adv;
+        } else {
+            *w++    = *r++;
+            prev_sp = false;
+        }
+    }
+    while (w > (unsigned char *)s && w[-1] == ' ') {
+        w--;
+    }
+    *w = '\0';
+}
+
 static void refresh_shelf_item_presentation(wra_ctx_t *ctx, wra_shelf_item_t *it) {
     if (ctx == NULL || it == NULL || ctx->client == NULL) {
         return;
@@ -1528,6 +1567,7 @@ static void refresh_shelf_item_presentation(wra_ctx_t *ctx, wra_shelf_item_t *it
     } else {
         snprintf(it->subtitle_buf, sizeof(it->subtitle_buf), "%s", author);
     }
+    flatten_single_line_inplace(it->subtitle_buf);
 
     uint32_t cached_cnt = it->stats.ikc_count;
     if (it->stats.wrz_count > cached_cnt) {
