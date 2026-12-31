@@ -134,7 +134,8 @@ typedef enum {
     WRA_SCREEN_CACHE_BOOKS    = 2,
     WRA_SCREEN_CATALOG        = 3,
     WRA_SCREEN_READER         = 4,
-    WRA_SCREEN_CONFLICT_MODAL = 5
+    WRA_SCREEN_CONFLICT_MODAL = 5,
+    WRA_SCREEN_BATCH_CACHE    = 6
 } wra_screen_t;
 
 typedef enum {
@@ -146,7 +147,8 @@ typedef enum {
     WRA_JOB_FETCH_CLOUD_PROGRESS = 5,
     WRA_JOB_QR_START             = 6,
     WRA_JOB_QR_POLL              = 7,
-    WRA_JOB_SHELF_SYNC           = 8
+    WRA_JOB_SHELF_SYNC           = 8,
+    WRA_JOB_BATCH_CACHE          = 9
 } wra_job_kind_t;
 
 typedef enum {
@@ -161,7 +163,8 @@ typedef enum {
     WRA_COMP_SHELF_SYNCED    = 9,
     WRA_COMP_SESSION_REVOKED = 10,
     WRA_COMP_CLOUD_PROGRESS  = 11,
-    WRA_COMP_SYNC_CONFLICT   = 12
+    WRA_COMP_SYNC_CONFLICT   = 12,
+    WRA_COMP_BATCH_DONE      = 13
 } wra_comp_kind_t;
 
 typedef struct {
@@ -222,6 +225,12 @@ typedef struct {
             bool         has_seed_sess;
             wr_session_t seed_sess;
         } shelf;
+        struct {
+            wr_book_t     book;
+            wr_chapter_t *chapters;
+            uint32_t      chapter_count;
+            uint64_t      batch_epoch;
+        } batch;
     } u;
 } wra_job_slot_t;
 
@@ -257,6 +266,16 @@ typedef struct {
             wr_progress_t    observed;
             wr_sync_record_t local_rec;
         } conflict;
+        struct {
+            uint64_t batch_epoch;
+            uint32_t done;
+            uint32_t total;
+            uint32_t saved;
+            uint32_t skipped;
+            uint32_t restricted;
+            uint32_t failed;
+            wr_err_t last_err;
+        } batch;
     } u;
 } wra_completion_t;
 
@@ -380,6 +399,37 @@ typedef struct wra_ctx_s {
     rd_position_t             cat_return_pos;
     char                      cat_heading[224];
 
+    /* Batch full-book offline cache state (live fields protected by job_lock) */
+    bool                      batch_inflight;
+    uint64_t                  batch_epoch;
+    bool                      batch_progress_dirty;
+    uint32_t                  batch_live_done;
+    uint32_t                  batch_live_total;
+    uint32_t                  batch_live_saved;
+    uint32_t                  batch_live_skipped;
+    uint32_t                  batch_live_restricted;
+    uint32_t                  batch_live_failed;
+    char                      batch_live_ch_title[96];
+
+    /* UI-thread-only batch cache modal view state */
+    uint32_t                  batch_shelf_idx;
+    wr_book_t                 batch_book;
+    bool                      batch_from_reader;
+    rd_position_t             batch_return_pos;
+    bool                      batch_limit_20;
+    bool                      batch_running;
+    uint32_t                  batch_ready_base;
+    uint32_t                  batch_book_total;
+    uint32_t                  batch_total;
+    uint32_t                  batch_done;
+    uint32_t                  batch_saved;
+    uint32_t                  batch_skipped;
+    uint32_t                  batch_restricted;
+    uint32_t                  batch_failed;
+    int32_t                   batch_progress_permille;
+    char                      batch_title[192];
+    char                      batch_body[384];
+
     /* Active & retired reader document instances */
     uint64_t                  next_prov_token;
     wra_doc_t                *active_doc;
@@ -432,18 +482,38 @@ static const ibr_action_item_t k_shelf_toolbar[] = {
 };
 
 static const ibr_action_item_t k_catalog_toolbar[] = {
-    { WRA_ACT_MERGE_IKB,    "合并 book.ikb", false },
-    { WRA_ACT_EXPORT_IKB,   "导出 .ikb",     false },
-    { WRA_ACT_DELETE_CACHE, "删除缓存",      false }
+    { WRA_ACT_CACHE_ALL,    "全书缓存", false },
+    { WRA_ACT_CACHE_NEXT20, "后续20章", false },
+    { WRA_ACT_MERGE_IKB,    "合并IKB",  false },
+    { WRA_ACT_EXPORT_IKB,   "导出",     false },
+    { WRA_ACT_DELETE_CACHE, "清除",     false }
+};
+
+static const ibr_action_item_t k_batch_running_buttons[] = {
+    { WRA_ACT_CACHE_CANCEL, "停止缓存", true }
+};
+
+static const ibr_action_item_t k_batch_partial_buttons[] = {
+    { WRA_ACT_CACHE_ALL,  "继续全书缓存",   true  },
+    { WRA_ACT_MERGE_IKB,  "合并为 book.ikb", false },
+    { WRA_ACT_BATCH_DONE, "返回目录",       false }
+};
+
+static const ibr_action_item_t k_batch_complete_buttons[] = {
+    { WRA_ACT_MERGE_IKB,  "合并为 book.ikb", true  },
+    { WRA_ACT_EXPORT_IKB, "导出到本机书库",  false },
+    { WRA_ACT_BATCH_DONE, "返回目录",       false }
 };
 
 static const ibr_action_item_t k_reader_menu[] = {
-    { WRA_ACT_TOC,          "目录与离线管理", false },
+    { WRA_ACT_TOC,          "目录与离线管理",  false },
+    { WRA_ACT_CACHE_ALL,    "全书缓存",       false },
+    { WRA_ACT_CACHE_NEXT20, "缓存后续 20 章",  false },
     { WRA_ACT_MERGE_IKB,    "合并为 book.ikb", false },
     { WRA_ACT_EXPORT_IKB,   "导出 .ikb",       false },
-    { WRA_ACT_SYNC_CLOUD,   "同步云端进度",   false },
-    { WRA_ACT_RETRY_RELOAD, "重试加载章节",   false },
-    { WRA_ACT_BACK_SHELF,   "返回微信书架",   false }
+    { WRA_ACT_SYNC_CLOUD,   "同步云端进度",    false },
+    { WRA_ACT_RETRY_RELOAD, "重试加载章节",    false },
+    { WRA_ACT_BACK_SHELF,   "返回微信书架",    false }
 };
 
 /* -------------------------------------------------------------------------
@@ -2406,6 +2476,79 @@ static bool submit_shelf_sync_job(wra_ctx_t *ctx, uint64_t online_epoch,
     return true;
 }
 
+static bool submit_batch_cache_job(wra_ctx_t *ctx, uint64_t batch_epoch,
+                                   const char *account_vid, const wr_book_t *book,
+                                   wr_chapter_t *chapters, uint32_t chapter_count) {
+    if (ctx == NULL || book == NULL || chapters == NULL || chapter_count == 0u) {
+        return false;
+    }
+    wra_mutex_lock(&ctx->job_lock);
+    if (ctx->suspended || ctx->shutting_down || batch_epoch != ctx->batch_epoch) {
+        wra_mutex_unlock(&ctx->job_lock);
+        return false;
+    }
+
+    wra_job_slot_t *free_sl = NULL;
+    for (uint32_t i = 0u; i < WRA_MAX_JOBS; i++) {
+        if (!ctx->jobs[i].in_use) {
+            free_sl = &ctx->jobs[i];
+            break;
+        }
+    }
+    if (free_sl == NULL) {
+        wra_mutex_unlock(&ctx->job_lock);
+        return false;
+    }
+
+    memset(free_sl, 0, sizeof(*free_sl));
+    free_sl->owner                 = ctx;
+    free_sl->in_use                = true;
+    free_sl->kind                  = WRA_JOB_BATCH_CACHE;
+    free_sl->suspend_epoch         = ctx->suspend_epoch;
+    free_sl->online_epoch          = ctx->online_epoch;
+    if (account_vid != NULL) {
+        wra_copy_str(free_sl->account_vid, sizeof(free_sl->account_vid), account_vid);
+    }
+    free_sl->u.batch.book          = *book;
+    free_sl->u.batch.chapters      = chapters;
+    free_sl->u.batch.chapter_count = chapter_count;
+    free_sl->u.batch.batch_epoch   = batch_epoch;
+
+    ctx->batch_inflight        = true;
+    ctx->batch_progress_dirty  = false;
+    ctx->batch_live_done       = 0u;
+    ctx->batch_live_total      = chapter_count;
+    ctx->batch_live_saved      = 0u;
+    ctx->batch_live_skipped    = 0u;
+    ctx->batch_live_restricted = 0u;
+    ctx->batch_live_failed     = 0u;
+    ctx->batch_live_ch_title[0] = '\0';
+    ctx->inflight_jobs++;
+    ctx->stats.inflight_jobs   = ctx->inflight_jobs;
+    ctx->stats.jobs_submitted++;
+    wra_mutex_unlock(&ctx->job_lock);
+
+    if (ctx->host.pal != NULL && ctx->host.pal->task.submit_io != NULL) {
+        if (ctx->host.pal->task.submit_io(ctx->host.pal->task.ctx,
+                                          wra_io_worker_fn, free_sl) != IKB_OK) {
+            wra_mutex_lock(&ctx->job_lock);
+            free_sl->in_use = false;
+            if (ctx->batch_epoch == batch_epoch) {
+                ctx->batch_inflight = false;
+            }
+            if (ctx->inflight_jobs > 0u) {
+                ctx->inflight_jobs--;
+            }
+            ctx->stats.inflight_jobs = ctx->inflight_jobs;
+            wra_mutex_unlock(&ctx->job_lock);
+            return false;
+        }
+    } else {
+        wra_io_worker_fn(free_sl);
+    }
+    return true;
+}
+
 /* -------------------------------------------------------------------------
  * Worker Job Implementations (ALL Network Runs Without `client_lock`!)
  * ------------------------------------------------------------------------- */
@@ -3304,6 +3447,199 @@ static wr_err_t worker_run_fetch_cloud(wra_ctx_t *ctx, const wra_job_slot_t *job
     return rc;
 }
 
+static bool wra_batch_is_aborted(wra_ctx_t *ctx, const wra_job_slot_t *job) {
+    if (ctx == NULL || job == NULL) {
+        return true;
+    }
+    wra_mutex_lock(&ctx->job_lock);
+    bool aborted = ctx->shutting_down
+                || ctx->suspended
+                || (job->suspend_epoch != ctx->suspend_epoch)
+                || (job->online_epoch != ctx->online_epoch)
+                || (job->u.batch.batch_epoch != ctx->batch_epoch);
+    wra_mutex_unlock(&ctx->job_lock);
+    return aborted;
+}
+
+static void wra_batch_publish_progress(wra_ctx_t *ctx, uint64_t batch_epoch,
+                                       uint32_t done, uint32_t total,
+                                       uint32_t saved, uint32_t skipped,
+                                       uint32_t restricted, uint32_t failed,
+                                       const char *ch_title) {
+    bool wake = false;
+    wra_mutex_lock(&ctx->job_lock);
+    if (!ctx->shutting_down && !ctx->suspended && ctx->batch_epoch == batch_epoch) {
+        ctx->batch_live_done       = done;
+        ctx->batch_live_total      = total;
+        ctx->batch_live_saved      = saved;
+        ctx->batch_live_skipped    = skipped;
+        ctx->batch_live_restricted = restricted;
+        ctx->batch_live_failed     = failed;
+        wra_copy_str(ctx->batch_live_ch_title, sizeof(ctx->batch_live_ch_title),
+                     (ch_title != NULL) ? ch_title : "");
+        ctx->batch_progress_dirty  = true;
+        wake                       = true;
+    }
+    wra_mutex_unlock(&ctx->job_lock);
+    if (wake && ctx->host.pal != NULL && ctx->host.pal->input.wake_ui != NULL) {
+        ctx->host.pal->input.wake_ui(ctx->host.pal->input.ctx);
+    }
+}
+
+static bool wra_src_is_ready(wr_ikc_source_t s) {
+    return (s == WR_IKC_SRC_IKC || s == WR_IKC_SRC_BOOK_IKB);
+}
+
+static wr_err_t worker_run_batch_cache(wra_ctx_t *ctx, const wra_job_slot_t *job,
+                                       wra_worker_scratch_t *ws, bool *out_emit) {
+    *out_emit = false;
+    wr_client_t *wc = wra_create_worker_client(ctx, job, false, ws->dev_id,
+                                               &ws->seed_sess, true, &ws->whal);
+    if (wc == NULL) {
+        return WR_ERR_NOMEM;
+    }
+
+    uint32_t total      = job->u.batch.chapter_count;
+    uint32_t done       = 0u;
+    uint32_t saved      = 0u;
+    uint32_t skipped    = 0u;
+    uint32_t restricted = 0u;
+    uint32_t failed     = 0u;
+    uint32_t consec_net = 0u;
+    wr_err_t last_err   = WR_OK;
+
+    for (uint32_t i = 0u; i < total; i++) {
+        if (wra_batch_is_aborted(ctx, job)) {
+            last_err = WR_ERR_ABORTED;
+            break;
+        }
+        const wr_chapter_t *ch = &job->u.batch.chapters[i];
+        int32_t uid            = ch->chapter_uid;
+        wra_batch_publish_progress(ctx, job->u.batch.batch_epoch,
+                                   done, total, saved, skipped, restricted, failed,
+                                   ch->title);
+
+        wr_err_t rc              = WR_ERR_STORAGE;
+        bool ready               = false;
+        wr_ikc_source_t src_kind = WR_IKC_MISSING;
+
+        void *stok = NULL;
+        if (wra_storage_begin(ctx, &stok)) {
+            rc = wr_ikb_resolve_chapter(wc, &job->u.batch.book, uid, &ws->res);
+            if (rc == WR_OK) {
+                src_kind = ws->res.source;
+                ready    = wr_ikc_resolved_is_ready(&ws->res);
+                if (!ready && src_kind != WR_IKC_MISSING) {
+                    rc    = wr_ikb_materialize_chapter(wc, &job->u.batch.book, uid, &ws->res);
+                    ready = (rc == WR_OK && wr_ikc_resolved_is_ready(&ws->res));
+                }
+            }
+            wra_storage_end(ctx, stok);
+        }
+
+        if (ready && wra_src_is_ready(src_kind)) {
+            skipped++;
+            done++;
+            consec_net = 0u;
+            continue;
+        }
+        if (ready) {
+            saved++;
+            done++;
+            consec_net = 0u;
+            continue;
+        }
+
+        if (rc == WR_OK && src_kind == WR_IKC_MISSING) {
+            if (!wra_is_online(ctx)) {
+                last_err = WR_ERR_HTTP;
+                break;
+            }
+            void *st2 = NULL;
+            if (!wra_storage_begin(ctx, &st2)) {
+                rc = WR_ERR_STORAGE;
+            } else {
+                rc = wr_raw_chapter_save(wc, &job->u.batch.book, ch);
+                if (rc == WR_OK && !wra_batch_is_aborted(ctx, job)) {
+                    rc = wr_raw_chapter_unpack_to_ikc(wc, &job->u.batch.book, uid);
+                }
+                if (rc == WR_OK && !wra_batch_is_aborted(ctx, job)) {
+                    rc    = wr_ikb_resolve_chapter(wc, &job->u.batch.book, uid, &ws->res);
+                    ready = (rc == WR_OK && wr_ikc_resolved_is_ready(&ws->res));
+                }
+                wra_storage_end(ctx, st2);
+            }
+        }
+
+        if (wra_batch_is_aborted(ctx, job)) {
+            last_err = WR_ERR_ABORTED;
+            break;
+        }
+
+        if (rc == WR_ERR_AUTH_EXPIRED || rc == WR_ERR_NOT_LOGGED_IN || !wr_client_is_logged_in(wc)) {
+            last_err = WR_ERR_AUTH_EXPIRED;
+            break;
+        }
+        if (ready && rc == WR_OK) {
+            saved++;
+            done++;
+            consec_net = 0u;
+        } else if (rc == WR_ERR_NEED_PAY || rc == WR_ERR_CRYPTO) {
+            restricted++;
+            done++;
+            consec_net = 0u;
+        } else if (rc == WR_ERR_STORAGE) {
+            failed++;
+            last_err = WR_ERR_STORAGE;
+            break;
+        } else {
+            failed++;
+            done++;
+            last_err = (rc != WR_OK) ? rc : WR_ERR_HTTP;
+            if (++consec_net >= 3u) {
+                break;
+            }
+        }
+    }
+
+    bool still_logged = wr_client_is_logged_in(wc);
+    if (still_logged) {
+        wr_client_get_session(wc, &ws->after_sess);
+    }
+    wr_client_destroy(wc);
+
+    if (wra_batch_is_aborted(ctx, job)) {
+        return WR_ERR_ABORTED;
+    }
+    if (!still_logged || last_err == WR_ERR_AUTH_EXPIRED) {
+        ws->session_revoked    = true;
+        ws->comp.kind          = WRA_COMP_SESSION_REVOKED;
+        ws->comp.online_epoch  = job->online_epoch;
+        ws->comp.suspend_epoch = job->suspend_epoch;
+        ws->comp.status        = WR_ERR_AUTH_EXPIRED;
+        wra_copy_str(ws->comp.account_vid, sizeof(ws->comp.account_vid), ws->seed_sess.vid);
+        *out_emit = true;
+        return WR_ERR_AUTH_EXPIRED;
+    }
+    wra_persist_refreshed_session(ctx, &ws->seed_sess, &ws->after_sess);
+
+    ws->comp.kind               = WRA_COMP_BATCH_DONE;
+    ws->comp.suspend_epoch      = job->suspend_epoch;
+    ws->comp.online_epoch       = job->online_epoch;
+    ws->comp.status             = last_err;
+    wra_copy_str(ws->comp.account_vid, sizeof(ws->comp.account_vid), job->account_vid);
+    ws->comp.u.batch.batch_epoch = job->u.batch.batch_epoch;
+    ws->comp.u.batch.done        = done;
+    ws->comp.u.batch.total       = total;
+    ws->comp.u.batch.saved       = saved;
+    ws->comp.u.batch.skipped     = skipped;
+    ws->comp.u.batch.restricted  = restricted;
+    ws->comp.u.batch.failed      = failed;
+    ws->comp.u.batch.last_err    = last_err;
+    *out_emit = true;
+    return (last_err == WR_OK) ? WR_OK : last_err;
+}
+
 static void wra_io_worker_fn(void *raw) {
     wra_job_slot_t *job = (wra_job_slot_t *)raw;
     if (job == NULL || job->owner == NULL) {
@@ -3312,13 +3648,17 @@ static void wra_io_worker_fn(void *raw) {
     wra_ctx_t *ctx = job->owner;
 
     wra_mutex_lock(&ctx->job_lock);
-    wra_job_kind_t kind = job->kind;
-    bool is_online_job  = (kind == WRA_JOB_QR_START
-                           || kind == WRA_JOB_QR_POLL
-                           || kind == WRA_JOB_SHELF_SYNC);
-    bool abort_early    = ctx->shutting_down || ctx->suspended
-                       || (job->suspend_epoch != ctx->suspend_epoch)
-                       || (is_online_job && job->online_epoch != ctx->online_epoch);
+    wra_job_kind_t kind        = job->kind;
+    wr_chapter_t *batch_ch_buf = (kind == WRA_JOB_BATCH_CACHE) ? job->u.batch.chapters : NULL;
+    uint64_t batch_epoch       = (kind == WRA_JOB_BATCH_CACHE) ? job->u.batch.batch_epoch : 0ull;
+    bool is_online_job         = (kind == WRA_JOB_QR_START
+                                  || kind == WRA_JOB_QR_POLL
+                                  || kind == WRA_JOB_SHELF_SYNC
+                                  || kind == WRA_JOB_BATCH_CACHE);
+    bool abort_early           = ctx->shutting_down || ctx->suspended
+                               || (job->suspend_epoch != ctx->suspend_epoch)
+                               || (is_online_job && job->online_epoch != ctx->online_epoch)
+                               || (kind == WRA_JOB_BATCH_CACHE && batch_epoch != ctx->batch_epoch);
     wra_mutex_unlock(&ctx->job_lock);
 
     wra_worker_scratch_t *ws = NULL;
@@ -3360,6 +3700,8 @@ static void wra_io_worker_fn(void *raw) {
                     rc = worker_run_push_sync(ctx, job, ws, &emit_comp);
                 } else if (kind == WRA_JOB_FETCH_CLOUD_PROGRESS) {
                     rc = worker_run_fetch_cloud(ctx, job, ws, &emit_comp);
+                } else if (kind == WRA_JOB_BATCH_CACHE) {
+                    rc = worker_run_batch_cache(ctx, job, ws, &emit_comp);
                 }
             }
         }
@@ -3379,10 +3721,14 @@ static void wra_io_worker_fn(void *raw) {
 
     bool epoch_valid = !ctx->shutting_down && !ctx->suspended
                     && (job->suspend_epoch == ctx->suspend_epoch)
-                    && (!is_online_job || job->online_epoch == ctx->online_epoch);
+                    && (!is_online_job || job->online_epoch == ctx->online_epoch)
+                    && (kind != WRA_JOB_BATCH_CACHE || batch_epoch == ctx->batch_epoch);
 
     if (kind == WRA_JOB_SHELF_SYNC && ctx->shelf_sync_epoch == job->online_epoch) {
         ctx->shelf_sync_inflight = false;
+    }
+    if (kind == WRA_JOB_BATCH_CACHE && ctx->batch_epoch == batch_epoch) {
+        ctx->batch_inflight = false;
     }
 
     if (ws != NULL) {
@@ -3419,6 +3765,9 @@ static void wra_io_worker_fn(void *raw) {
     }
     if (unused_png != NULL) {
         wra_large_free(&ctx->host, unused_png);
+    }
+    if (batch_ch_buf != NULL) {
+        wra_large_free(&ctx->host, batch_ch_buf);
     }
 
     if (ws != NULL && chain_kind == WRA_JOB_QR_POLL) {
@@ -4544,12 +4893,16 @@ static void wra_suspend(void *raw_ctx) {
     }
 
     wra_mutex_lock(&ctx->job_lock);
-    bool was_qr = ctx->qr_polling;
+    bool was_qr    = ctx->qr_polling;
+    bool was_batch = ctx->batch_inflight;
     ctx->suspended           = true;
     ctx->suspend_epoch++;
     ctx->online_epoch++;
+    ctx->batch_epoch++;
     ctx->qr_polling          = false;
     ctx->shelf_sync_inflight = false;
+    ctx->batch_inflight      = false;
+    ctx->batch_progress_dirty = false;
     ctx->pending_login_epoch = 0ull;
     memset(&ctx->pending_login_sess, 0, sizeof(ctx->pending_login_sess));
     wra_mutex_unlock(&ctx->job_lock);
@@ -4563,6 +4916,14 @@ static void wra_suspend(void *raw_ctx) {
         memset(&ctx->qr_bmp, 0, sizeof(ctx->qr_bmp));
         snprintf(ctx->modal_body, sizeof(ctx->modal_body),
                  "%s", "休眠已暂停登录，请重新点击扫码登录");
+    }
+    if (was_batch || (ctx->screen == WRA_SCREEN_BATCH_CACHE && ctx->batch_running)) {
+        ctx->batch_running = false;
+        snprintf(ctx->batch_title, sizeof(ctx->batch_title), "%s", "休眠已暂停全书缓存");
+        snprintf(ctx->batch_body, sizeof(ctx->batch_body),
+                 "%.60s\n本次已新增 %lu 章，唤醒后可继续全书缓存。",
+                 (ctx->batch_book.title[0] != '\0') ? ctx->batch_book.title : ctx->batch_book.book_id,
+                 (unsigned long)ctx->batch_saved);
     }
 }
 
@@ -4650,13 +5011,16 @@ static void wra_prepare_shutdown(void *raw_ctx) {
     }
 
     wra_mutex_lock(&ctx->job_lock);
-    ctx->shutting_down       = true;
-    ctx->suspended           = true;
+    ctx->shutting_down        = true;
+    ctx->suspended            = true;
     ctx->suspend_epoch++;
     ctx->online_epoch++;
-    ctx->qr_polling          = false;
-    ctx->shelf_sync_inflight = false;
-    ctx->pending_login_epoch = 0ull;
+    ctx->batch_epoch++;
+    ctx->qr_polling           = false;
+    ctx->shelf_sync_inflight  = false;
+    ctx->batch_inflight       = false;
+    ctx->batch_progress_dirty = false;
+    ctx->pending_login_epoch  = 0ull;
     memset(&ctx->pending_login_sess, 0, sizeof(ctx->pending_login_sess));
     wra_mutex_unlock(&ctx->job_lock);
 
@@ -4725,6 +5089,26 @@ static ikb_err_t wra_describe_view(void *raw_ctx, ibr_view_desc_t *out_view) {
         out_view->modal.button_count      = polling_now
             ? (uint8_t)(sizeof(k_auth_polling_buttons) / sizeof(k_auth_polling_buttons[0]))
             : (uint8_t)(sizeof(k_auth_buttons) / sizeof(k_auth_buttons[0]));
+        return IKB_OK;
+    }
+
+    if (ctx->screen == WRA_SCREEN_BATCH_CACHE) {
+        out_view->kind                    = IBR_VIEW_MODAL;
+        out_view->modal.title             = (ctx->batch_title[0] != '\0') ? ctx->batch_title : "全书缓存";
+        out_view->modal.body              = ctx->batch_body;
+        out_view->modal.center_image      = NULL;
+        out_view->modal.progress_permille = ctx->batch_progress_permille;
+        if (ctx->batch_running) {
+            out_view->modal.buttons      = k_batch_running_buttons;
+            out_view->modal.button_count = (uint8_t)(sizeof(k_batch_running_buttons) / sizeof(k_batch_running_buttons[0]));
+        } else {
+            uint32_t ready_now = ctx->batch_ready_base + ctx->batch_saved;
+            bool all_ready     = (ctx->batch_book_total > 0u && ready_now >= ctx->batch_book_total);
+            out_view->modal.buttons      = all_ready ? k_batch_complete_buttons : k_batch_partial_buttons;
+            out_view->modal.button_count = all_ready
+                ? (uint8_t)(sizeof(k_batch_complete_buttons) / sizeof(k_batch_complete_buttons[0]))
+                : (uint8_t)(sizeof(k_batch_partial_buttons) / sizeof(k_batch_partial_buttons[0]));
+        }
         return IKB_OK;
     }
 
@@ -4882,6 +5266,11 @@ static ikb_err_t wra_on_select_item(void *raw_ctx, uint32_t item_idx) {
 }
 
 static bool resolve_action_target_book(wra_ctx_t *ctx, uint32_t *out_shelf_idx) {
+    if (ctx->screen == WRA_SCREEN_BATCH_CACHE && ctx->batch_book.book_id[0] != '\0') {
+        ctx->ui_book   = ctx->batch_book;
+        *out_shelf_idx = ctx->batch_shelf_idx;
+        return true;
+    }
     if (ctx->screen == WRA_SCREEN_CATALOG && ctx->cat_book.book_id[0] != '\0') {
         ctx->ui_book   = ctx->cat_book;
         *out_shelf_idx = ctx->cat_shelf_idx;
@@ -5009,7 +5398,260 @@ static ikb_err_t handle_merge_or_export_ikb(wra_ctx_t *ctx, bool is_export) {
         snprintf(ctx->status_buf, sizeof(ctx->status_buf),
                  "%s: %s", is_export ? "导出失败" : "合并失败", wr_err_str(rc));
     }
+    if (ctx->screen == WRA_SCREEN_BATCH_CACHE) {
+        snprintf(ctx->batch_body, sizeof(ctx->batch_body),
+                 "%.60s\n%s",
+                 (ctx->batch_book.title[0] != '\0') ? ctx->batch_book.title : ctx->batch_book.book_id,
+                 ctx->status_buf);
+    }
     return ierr;
+}
+
+static uint32_t count_catalog_ready_chapters(const wra_ctx_t *ctx) {
+    uint32_t ready = 0u;
+    for (uint32_t i = 0u; i < ctx->cat_count; i++) {
+        if (wra_src_is_ready(ctx->cat_items[i].src_state) && !ctx->cat_items[i].corrupt) {
+            ready++;
+        }
+    }
+    return ready;
+}
+
+static void format_batch_running_body(wra_ctx_t *ctx, const char *ch_title) {
+    const char *bname = (ctx->batch_book.title[0] != '\0')
+                      ? ctx->batch_book.title
+                      : ctx->batch_book.book_id;
+    uint32_t step = (ctx->batch_done < ctx->batch_total) ? (ctx->batch_done + 1u) : ctx->batch_total;
+    if (ch_title != NULL && ch_title[0] != '\0') {
+        snprintf(ctx->batch_body, sizeof(ctx->batch_body),
+                 "%.48s\n正在缓存第 %lu / %lu 章：%.48s\n新增 %lu · 跳过 %lu · 受限 %lu · 失败 %lu",
+                 bname,
+                 (unsigned long)step,
+                 (unsigned long)ctx->batch_total,
+                 ch_title,
+                 (unsigned long)ctx->batch_saved,
+                 (unsigned long)ctx->batch_skipped,
+                 (unsigned long)ctx->batch_restricted,
+                 (unsigned long)ctx->batch_failed);
+    } else {
+        snprintf(ctx->batch_body, sizeof(ctx->batch_body),
+                 "%.48s\n正在缓存第 %lu / %lu 章\n新增 %lu · 跳过 %lu · 受限 %lu · 失败 %lu",
+                 bname,
+                 (unsigned long)step,
+                 (unsigned long)ctx->batch_total,
+                 (unsigned long)ctx->batch_saved,
+                 (unsigned long)ctx->batch_skipped,
+                 (unsigned long)ctx->batch_restricted,
+                 (unsigned long)ctx->batch_failed);
+    }
+}
+
+static ikb_err_t handle_start_batch_cache(wra_ctx_t *ctx, bool limit_20) {
+    if (ctx == NULL || ctx->client == NULL) {
+        return IKB_ERR_INVALID_ARG;
+    }
+
+    /* Stop any existing batch cache job first */
+    wra_mutex_lock(&ctx->job_lock);
+    ctx->batch_epoch++;
+    ctx->batch_inflight       = false;
+    ctx->batch_progress_dirty = false;
+    wra_mutex_unlock(&ctx->job_lock);
+    wra_drain_cancel_transport(ctx);
+
+    bool from_reader       = false;
+    rd_position_t ret_pos  = { 0u, 0u };
+    uint32_t sidx          = 0u;
+    if (ctx->screen == WRA_SCREEN_READER && ctx->active_doc != NULL) {
+        from_reader = true;
+        ret_pos     = ctx->active_doc->last_pos;
+        sidx        = ctx->active_doc->shelf_idx;
+        detach_active_doc(ctx);
+    } else if (ctx->screen == WRA_SCREEN_CATALOG || ctx->screen == WRA_SCREEN_BATCH_CACHE) {
+        from_reader = ctx->cat_from_reader;
+        ret_pos     = ctx->cat_return_pos;
+        sidx        = (ctx->screen == WRA_SCREEN_BATCH_CACHE) ? ctx->batch_shelf_idx : ctx->cat_shelf_idx;
+    } else if (!resolve_action_target_book(ctx, &sidx)) {
+        return IKB_ERR_NOT_FOUND;
+    }
+
+    if (sidx >= ctx->shelf_count) {
+        return IKB_ERR_NOT_FOUND;
+    }
+
+    if (ctx->shelf[sidx].book.format == WR_FORMAT_PDF) {
+        snprintf(ctx->status_buf, sizeof(ctx->status_buf), "%s", "PDF 书籍暂不支持批量缓存");
+        return IKB_ERR_UNSUPPORTED;
+    }
+
+    ctx->cat_from_reader = from_reader;
+    ctx->cat_return_pos  = ret_pos;
+    ikb_err_t lerr = load_catalog_for_shelf_book(ctx, sidx);
+    if (lerr != IKB_OK || ctx->cat_count == 0u) {
+        snprintf(ctx->status_buf, sizeof(ctx->status_buf), "%s", "无法获取本书目录，请联网后重试");
+        return (lerr != IKB_OK) ? lerr : IKB_ERR_NOT_FOUND;
+    }
+
+    uint32_t ready_now = count_catalog_ready_chapters(ctx);
+    uint32_t start_idx = 0u;
+    if (limit_20) {
+        uint32_t anchor_uid = from_reader ? ret_pos.chapter_uid
+                            : (ctx->shelf[sidx].has_local_pos && ctx->shelf[sidx].local_pos.uid >= 0
+                               ? (uint32_t)ctx->shelf[sidx].local_pos.uid : 0u);
+        if (anchor_uid > 0u) {
+            for (uint32_t i = 0u; i < ctx->cat_count; i++) {
+                if ((uint32_t)ctx->cat_items[i].ch.chapter_uid == anchor_uid) {
+                    start_idx = i;
+                    break;
+                }
+            }
+        }
+    }
+
+    uint32_t max_take = limit_20 ? 20u : ctx->cat_count;
+    uint32_t todo_cnt = 0u;
+    for (uint32_t i = start_idx; i < ctx->cat_count && todo_cnt < max_take; i++) {
+        if (!wra_src_is_ready(ctx->cat_items[i].src_state) || ctx->cat_items[i].corrupt) {
+            todo_cnt++;
+        }
+    }
+
+    ctx->batch_shelf_idx   = sidx;
+    ctx->batch_book        = ctx->cat_book;
+    ctx->batch_from_reader = from_reader;
+    ctx->batch_return_pos  = ret_pos;
+    ctx->batch_limit_20    = limit_20;
+    ctx->batch_ready_base  = ready_now;
+    ctx->batch_book_total  = ctx->cat_count;
+    ctx->batch_total       = todo_cnt;
+    ctx->batch_done        = 0u;
+    ctx->batch_saved       = 0u;
+    ctx->batch_skipped     = 0u;
+    ctx->batch_restricted  = 0u;
+    ctx->batch_failed      = 0u;
+
+    const char *bname = (ctx->batch_book.title[0] != '\0')
+                      ? ctx->batch_book.title
+                      : ctx->batch_book.book_id;
+
+    if (todo_cnt == 0u) {
+        ctx->batch_running           = false;
+        ctx->batch_progress_permille = (ctx->cat_count > 0u)
+                                     ? (int32_t)((ready_now * 1000u) / ctx->cat_count)
+                                     : 1000;
+        snprintf(ctx->batch_title, sizeof(ctx->batch_title), "%s",
+                 limit_20 ? "后续 20 章均已缓存" : "全书已缓存完成");
+        snprintf(ctx->batch_body, sizeof(ctx->batch_body),
+                 "%.60s\n已就绪 %lu / %lu 章，可直接离线阅读或合并为 book.ikb。",
+                 bname, (unsigned long)ready_now, (unsigned long)ctx->cat_count);
+        ctx->screen = WRA_SCREEN_BATCH_CACHE;
+        return IKB_OK;
+    }
+
+    wr_chapter_t *todo_buf = (wr_chapter_t *)wra_large_alloc(&ctx->host,
+                                                             (size_t)todo_cnt * sizeof(wr_chapter_t));
+    if (todo_buf == NULL) {
+        snprintf(ctx->status_buf, sizeof(ctx->status_buf), "%s", "内存不足，无法启动全书缓存");
+        return IKB_ERR_NOMEM;
+    }
+    uint32_t wi = 0u;
+    for (uint32_t i = start_idx; i < ctx->cat_count && wi < todo_cnt; i++) {
+        if (!wra_src_is_ready(ctx->cat_items[i].src_state) || ctx->cat_items[i].corrupt) {
+            todo_buf[wi++] = ctx->cat_items[i].ch;
+        }
+    }
+
+    wra_mutex_lock(&ctx->client_lock);
+    wr_client_get_session(ctx->client, &ctx->ui_sess);
+    wra_mutex_unlock(&ctx->client_lock);
+
+    wra_mutex_lock(&ctx->job_lock);
+    uint64_t new_epoch = ++ctx->batch_epoch;
+    wra_mutex_unlock(&ctx->job_lock);
+
+    ctx->batch_running           = true;
+    ctx->batch_progress_permille = 0;
+    snprintf(ctx->batch_title, sizeof(ctx->batch_title), "%s",
+             limit_20 ? "缓存后续 20 章" : "全书离线缓存");
+    format_batch_running_body(ctx, (todo_cnt > 0u) ? todo_buf[0].title : NULL);
+    ctx->screen = WRA_SCREEN_BATCH_CACHE;
+
+    if (!submit_batch_cache_job(ctx, new_epoch, ctx->ui_sess.vid,
+                                &ctx->batch_book, todo_buf, todo_cnt)) {
+        wra_large_free(&ctx->host, todo_buf);
+        ctx->batch_running = false;
+        snprintf(ctx->batch_title, sizeof(ctx->batch_title), "%s", "全书缓存启动失败");
+        snprintf(ctx->batch_body, sizeof(ctx->batch_body),
+                 "%.60s\n后台任务繁忙，请稍后重试。", bname);
+        return IKB_ERR_IO;
+    }
+    return IKB_OK;
+}
+
+static ikb_err_t handle_cancel_batch_cache(wra_ctx_t *ctx) {
+    if (ctx == NULL) {
+        return IKB_ERR_INVALID_ARG;
+    }
+    wra_mutex_lock(&ctx->job_lock);
+    ctx->batch_epoch++;
+    ctx->batch_inflight       = false;
+    ctx->batch_progress_dirty = false;
+    uint32_t saved            = ctx->batch_live_saved;
+    uint32_t skipped          = ctx->batch_live_skipped;
+    uint32_t restricted       = ctx->batch_live_restricted;
+    uint32_t failed           = ctx->batch_live_failed;
+    uint32_t done             = ctx->batch_live_done;
+    wra_mutex_unlock(&ctx->job_lock);
+
+    wra_drain_cancel_transport(ctx);
+
+    ctx->batch_running    = false;
+    ctx->batch_done       = done;
+    ctx->batch_saved      = saved;
+    ctx->batch_skipped    = skipped;
+    ctx->batch_restricted = restricted;
+    ctx->batch_failed     = failed;
+
+    if (ctx->batch_shelf_idx < ctx->shelf_count) {
+        (void)load_catalog_for_shelf_book(ctx, ctx->batch_shelf_idx);
+        wra_mutex_lock(&ctx->client_lock);
+        void *stok = NULL;
+        if (ctx->client != NULL && wra_storage_begin(ctx, &stok)) {
+            refresh_shelf_item_presentation(ctx, &ctx->shelf[ctx->batch_shelf_idx]);
+            wra_storage_end(ctx, stok);
+        }
+        wra_mutex_unlock(&ctx->client_lock);
+    }
+
+    uint32_t ready_now = count_catalog_ready_chapters(ctx);
+    ctx->batch_ready_base        = (ready_now >= saved) ? (ready_now - saved) : 0u;
+    ctx->batch_progress_permille = (ctx->batch_book_total > 0u)
+                                 ? (int32_t)((ready_now * 1000u) / ctx->batch_book_total)
+                                 : 0;
+    const char *bname = (ctx->batch_book.title[0] != '\0')
+                      ? ctx->batch_book.title
+                      : ctx->batch_book.book_id;
+    snprintf(ctx->batch_title, sizeof(ctx->batch_title), "%s", "全书缓存已停止");
+    snprintf(ctx->batch_body, sizeof(ctx->batch_body),
+             "%.60s\n当前已就绪 %lu / %lu 章（本次新增 %lu，受限 %lu，失败 %lu）。",
+             bname,
+             (unsigned long)ready_now,
+             (unsigned long)ctx->batch_book_total,
+             (unsigned long)saved,
+             (unsigned long)restricted,
+             (unsigned long)failed);
+    return IKB_OK;
+}
+
+static void leave_batch_cache_screen(wra_ctx_t *ctx) {
+    if (ctx->batch_running) {
+        (void)handle_cancel_batch_cache(ctx);
+    } else if (ctx->batch_shelf_idx < ctx->shelf_count) {
+        (void)load_catalog_for_shelf_book(ctx, ctx->batch_shelf_idx);
+    }
+    ctx->cat_from_reader = ctx->batch_from_reader;
+    ctx->cat_return_pos  = ctx->batch_return_pos;
+    ctx->screen          = WRA_SCREEN_CATALOG;
 }
 
 static ikb_err_t handle_delete_book_cache(wra_ctx_t *ctx) {
@@ -5491,6 +6133,30 @@ static ikb_err_t wra_on_action(void *raw_ctx, uint32_t action_id) {
         return IKB_OK;
     }
 
+    if (action_id == WRA_ACT_CACHE_ALL || action_id == WRA_ACT_CACHE_NEXT20) {
+        ikb_err_t err = handle_start_batch_cache(ctx, action_id == WRA_ACT_CACHE_NEXT20);
+        if (ctx->host.request_redraw != NULL) {
+            ctx->host.request_redraw(ctx->host.host_ctx);
+        }
+        return err;
+    }
+
+    if (action_id == WRA_ACT_CACHE_CANCEL) {
+        ikb_err_t err = handle_cancel_batch_cache(ctx);
+        if (ctx->host.request_redraw != NULL) {
+            ctx->host.request_redraw(ctx->host.host_ctx);
+        }
+        return err;
+    }
+
+    if (action_id == WRA_ACT_BATCH_DONE) {
+        leave_batch_cache_screen(ctx);
+        if (ctx->host.request_redraw != NULL) {
+            ctx->host.request_redraw(ctx->host.host_ctx);
+        }
+        return IKB_OK;
+    }
+
     if (action_id == WRA_ACT_MERGE_IKB) {
         ikb_err_t err = handle_merge_or_export_ikb(ctx, false);
         if (ctx->host.request_redraw != NULL) {
@@ -5651,6 +6317,10 @@ static bool wra_on_back(void *raw_ctx) {
     if (ctx->screen == WRA_SCREEN_AUTH_MODAL
         && (wra_is_qr_polling_locked(ctx) || ctx->qr_bmp.pixels != NULL)) {
         (void)handle_login_cancel(ctx);
+        return true;
+    }
+    if (ctx->screen == WRA_SCREEN_BATCH_CACHE) {
+        leave_batch_cache_screen(ctx);
         return true;
     }
     if (ctx->screen == WRA_SCREEN_READER) {
@@ -6114,6 +6784,113 @@ static void poll_handle_cloud_progress(wra_ctx_t *ctx, wra_doc_t *doc,
     }
 }
 
+static void poll_handle_batch_progress(wra_ctx_t *ctx) {
+    bool dirty        = false;
+    uint32_t done     = 0u;
+    uint32_t total    = 0u;
+    uint32_t saved    = 0u;
+    uint32_t skipped  = 0u;
+    uint32_t restr    = 0u;
+    uint32_t failed   = 0u;
+    char ch_title[96];
+    ch_title[0] = '\0';
+
+    wra_mutex_lock(&ctx->job_lock);
+    if (ctx->batch_progress_dirty) {
+        dirty                   = true;
+        ctx->batch_progress_dirty = false;
+        done                    = ctx->batch_live_done;
+        total                   = ctx->batch_live_total;
+        saved                   = ctx->batch_live_saved;
+        skipped                 = ctx->batch_live_skipped;
+        restr                   = ctx->batch_live_restricted;
+        failed                  = ctx->batch_live_failed;
+        wra_copy_str(ch_title, sizeof(ch_title), ctx->batch_live_ch_title);
+    }
+    wra_mutex_unlock(&ctx->job_lock);
+
+    if (!dirty || !ctx->batch_running || ctx->screen != WRA_SCREEN_BATCH_CACHE) {
+        return;
+    }
+    ctx->batch_done       = done;
+    ctx->batch_total      = total;
+    ctx->batch_saved      = saved;
+    ctx->batch_skipped    = skipped;
+    ctx->batch_restricted = restr;
+    ctx->batch_failed     = failed;
+    ctx->batch_progress_permille = (total > 0u) ? (int32_t)((done * 1000u) / total) : 0;
+    format_batch_running_body(ctx, ch_title);
+    if (ctx->host.request_redraw != NULL) {
+        ctx->host.request_redraw(ctx->host.host_ctx);
+    }
+}
+
+static void poll_handle_batch_done(wra_ctx_t *ctx, const wra_completion_t *rec,
+                                   uint64_t cur_susp_epoch, uint64_t cur_online_epoch,
+                                   uint64_t cur_batch_epoch) {
+    bool valid = (rec->suspend_epoch == cur_susp_epoch)
+              && (rec->online_epoch == cur_online_epoch)
+              && (rec->u.batch.batch_epoch == cur_batch_epoch);
+    if (!valid) {
+        ctx->stats.stale_notifications_dropped++;
+        return;
+    }
+
+    ctx->batch_running    = false;
+    ctx->batch_done       = rec->u.batch.done;
+    ctx->batch_total      = rec->u.batch.total;
+    ctx->batch_saved      = rec->u.batch.saved;
+    ctx->batch_skipped    = rec->u.batch.skipped;
+    ctx->batch_restricted = rec->u.batch.restricted;
+    ctx->batch_failed     = rec->u.batch.failed;
+
+    if (ctx->batch_shelf_idx < ctx->shelf_count) {
+        (void)load_catalog_for_shelf_book(ctx, ctx->batch_shelf_idx);
+        wra_mutex_lock(&ctx->client_lock);
+        void *stok = NULL;
+        if (ctx->client != NULL && wra_storage_begin(ctx, &stok)) {
+            refresh_shelf_item_presentation(ctx, &ctx->shelf[ctx->batch_shelf_idx]);
+            wra_storage_end(ctx, stok);
+        }
+        wra_mutex_unlock(&ctx->client_lock);
+    }
+
+    uint32_t ready_now = count_catalog_ready_chapters(ctx);
+    ctx->batch_ready_base        = (ready_now >= ctx->batch_saved)
+                                 ? (ready_now - ctx->batch_saved) : 0u;
+    ctx->batch_progress_permille = (ctx->batch_book_total > 0u)
+                                 ? (int32_t)((ready_now * 1000u) / ctx->batch_book_total)
+                                 : 1000;
+
+    const char *bname = (ctx->batch_book.title[0] != '\0')
+                      ? ctx->batch_book.title
+                      : ctx->batch_book.book_id;
+    wr_err_t lerr = rec->u.batch.last_err;
+
+    if (lerr == WR_OK && ctx->batch_failed == 0u) {
+        snprintf(ctx->batch_title, sizeof(ctx->batch_title), "%s",
+                 ctx->batch_limit_20 ? "后续 20 章缓存完成" : "全书缓存完成");
+    } else if (lerr == WR_ERR_STORAGE) {
+        snprintf(ctx->batch_title, sizeof(ctx->batch_title), "%s", "缓存中断 · 存储异常");
+    } else {
+        snprintf(ctx->batch_title, sizeof(ctx->batch_title), "%s", "缓存中断 · 网络异常");
+    }
+
+    snprintf(ctx->batch_body, sizeof(ctx->batch_body),
+             "%.56s\n已就绪 %lu / %lu 章\n本次新增 %lu · 跳过 %lu · 需购买/受限 %lu · 失败 %lu",
+             bname,
+             (unsigned long)ready_now,
+             (unsigned long)ctx->batch_book_total,
+             (unsigned long)ctx->batch_saved,
+             (unsigned long)ctx->batch_skipped,
+             (unsigned long)ctx->batch_restricted,
+             (unsigned long)ctx->batch_failed);
+
+    if (ctx->host.request_redraw != NULL) {
+        ctx->host.request_redraw(ctx->host.host_ctx);
+    }
+}
+
 static void wra_on_poll(void *raw_ctx) {
     wra_ctx_t *ctx = (wra_ctx_t *)raw_ctx;
     if (ctx == NULL) {
@@ -6125,6 +6902,8 @@ static void wra_on_poll(void *raw_ctx) {
     if (skip) {
         return;
     }
+
+    poll_handle_batch_progress(ctx);
 
     wra_completion_t *rec = (wra_completion_t *)wra_fast_alloc(&ctx->host, sizeof(*rec));
     if (rec == NULL) {
@@ -6142,7 +6921,13 @@ static void wra_on_poll(void *raw_ctx) {
         ctx->comp_count--;
         uint64_t cur_susp_epoch   = ctx->suspend_epoch;
         uint64_t cur_online_epoch = ctx->online_epoch;
+        uint64_t cur_batch_epoch  = ctx->batch_epoch;
         wra_mutex_unlock(&ctx->job_lock);
+
+        if (rec->kind == WRA_COMP_BATCH_DONE) {
+            poll_handle_batch_done(ctx, rec, cur_susp_epoch, cur_online_epoch, cur_batch_epoch);
+            continue;
+        }
 
         if (rec->kind == WRA_COMP_QR_READY
             || rec->kind == WRA_COMP_QR_STATUS

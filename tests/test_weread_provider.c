@@ -6558,6 +6558,118 @@ static void test_r2_p2_1_corrupt_book_ikb_preserves_standalone_ikc(void) {
 #endif
 }
 
+/* -------------------------------------------------------------------------
+ * Test 18: Full-Book Batch Cache (`WRA_ACT_CACHE_ALL` / `WRA_ACT_CACHE_NEXT20`
+ *          / `WRA_ACT_CACHE_CANCEL` / `WRA_ACT_BATCH_DONE`)
+ * ------------------------------------------------------------------------- */
+static void test_batch_full_book_cache_and_cancel(void) {
+    char root_dir[512], cache_dir[560];
+    make_temp_dir("batch_cache", root_dir, sizeof(root_dir));
+    snprintf(cache_dir, sizeof(cache_dir), "%s/cache", root_dir);
+    CHECK(mkdir(cache_dir, 0755) == 0);
+    CHECK(populate_offline_weread_fixture(cache_dir));
+
+    /* Trim BOOK_A catalog to chapters 101 (.ikc ready) and 102 (.wrz local raw)
+     * so offline batch cache cleanly materializes 102 -> .ikc to 100%! */
+    wr_hal_t ihal;
+    wr_client_t *ic = open_inspector_client(cache_dir, &ihal);
+    CHECK(ic != NULL);
+
+    wr_book_t book_a;
+    memset(&book_a, 0, sizeof(book_a));
+    snprintf(book_a.book_id, sizeof(book_a.book_id), "%s", "BOOK_A");
+    snprintf(book_a.title, sizeof(book_a.title), "%s", "甲书 · 全书缓存测试");
+    snprintf(book_a.format_str, sizeof(book_a.format_str), "%s", "epub");
+    book_a.format       = WR_FORMAT_EPUB;
+    book_a.version      = 1;
+    book_a.chapter_size = 2;
+
+    wr_chapter_t cat2[2];
+    memset(cat2, 0, sizeof(cat2));
+    cat2[0].chapter_uid = 101;
+    cat2[0].chapter_idx = 1;
+    cat2[0].level       = 1;
+    snprintf(cat2[0].title, sizeof(cat2[0].title), "%s", "第一章");
+    cat2[1].chapter_uid = 102;
+    cat2[1].chapter_idx = 2;
+    cat2[1].level       = 1;
+    snprintf(cat2[1].title, sizeof(cat2[1].title), "%s", "第二章");
+
+    CHECK(wr_store_save_shelf(ic, &book_a, 1u) == WR_OK);
+    CHECK(wr_store_save_catalog(ic, &book_a, cat2, 2u) == WR_OK);
+
+    ibr_pal_posix_cfg_t pcfg;
+    ibr_pal_posix_cfg_default(&pcfg, IBR_PROFILE_S31);
+    pcfg.network_online = false;
+    pcfg.manual_io_mode = true;
+    ibr_pal_posix_t *pal_p = NULL;
+    ibr_pal_t pal;
+    CHECK(ibr_pal_posix_init(&pal_p, &pcfg, &pal) == IKB_OK);
+
+    ibr_shell_cfg_t scfg;
+    ibr_shell_cfg_default(&scfg);
+    scfg.pal              = &pal;
+    scfg.cache_dir        = cache_dir;
+    scfg.enable_prerender = false;
+    ibr_shell_t *shell = NULL;
+    CHECK(ibr_shell_create(&shell, &scfg) == IKB_OK);
+
+    const ibr_provider_t *prov = weread_provider_get();
+    void *pctx = NULL;
+    CHECK(ibr_shell_add_provider(shell, prov, &pctx) == IKB_OK);
+    CHECK(ibr_shell_present_if_needed(shell) == IKB_OK);
+
+    /* Open catalog: 101 ready, 102待展开 -> 就绪 1/2 */
+    CHECK(prov->on_action(pctx, WRA_ACT_CACHE_MGR) == IKB_OK);
+    ibr_view_desc_t vd;
+    CHECK(prov->describe_view(pctx, &vd) == IKB_OK && vd.kind == IBR_VIEW_LIST);
+    CHECK(vd.list.status_text != NULL && strstr(vd.list.status_text, "就绪 1/2") != NULL);
+
+    /* 1) Trigger full-book cache and immediately cancel while queued in manual_io */
+    CHECK(prov->on_action(pctx, WRA_ACT_CACHE_ALL) == IKB_OK);
+    CHECK(prov->describe_view(pctx, &vd) == IKB_OK && vd.kind == IBR_VIEW_MODAL);
+    CHECK(vd.modal.progress_permille == 0 && vd.modal.button_count == 1u);
+    CHECK(vd.modal.buttons[0].action_id == WRA_ACT_CACHE_CANCEL);
+    CHECK(ibr_pal_posix_pending_io_count(pal_p) == 1u);
+
+    CHECK(prov->on_action(pctx, WRA_ACT_CACHE_CANCEL) == IKB_OK);
+    drain_manual_io_and_poll(pal_p, shell, 4);
+    CHECK(prov->describe_view(pctx, &vd) == IKB_OK && vd.kind == IBR_VIEW_MODAL);
+    CHECK(vd.modal.title != NULL && strstr(vd.modal.title, "已停止") != NULL);
+
+    /* 2) Trigger full-book cache again and let worker run to completion */
+    CHECK(prov->on_action(pctx, WRA_ACT_CACHE_ALL) == IKB_OK);
+    CHECK(ibr_pal_posix_pending_io_count(pal_p) == 1u);
+    drain_manual_io_and_poll(pal_p, shell, 8);
+
+    CHECK(prov->describe_view(pctx, &vd) == IKB_OK && vd.kind == IBR_VIEW_MODAL);
+    CHECK(vd.modal.progress_permille == 1000);
+    CHECK(vd.modal.title != NULL && strstr(vd.modal.title, "全书缓存完成") != NULL);
+    CHECK(vd.modal.button_count == 3u && vd.modal.buttons[0].action_id == WRA_ACT_MERGE_IKB);
+
+    /* 3) Return to catalog -> both chapters ready (就绪 2/2) */
+    CHECK(prov->on_action(pctx, WRA_ACT_BATCH_DONE) == IKB_OK);
+    CHECK(prov->describe_view(pctx, &vd) == IKB_OK && vd.kind == IBR_VIEW_LIST);
+    CHECK(vd.list.status_text != NULL && strstr(vd.list.status_text, "就绪 2/2") != NULL);
+
+    /* 4) Triggering WRA_ACT_CACHE_ALL again when already 2/2 queues 0 IO jobs */
+    CHECK(prov->on_action(pctx, WRA_ACT_CACHE_ALL) == IKB_OK);
+    CHECK(ibr_pal_posix_pending_io_count(pal_p) == 0u);
+    CHECK(prov->describe_view(pctx, &vd) == IKB_OK && vd.kind == IBR_VIEW_MODAL);
+    CHECK(vd.modal.progress_permille == 1000);
+
+    CHECK(ibr_shell_remove_provider(shell, prov) == IKB_OK);
+    ibr_shell_destroy(shell);
+    wr_client_destroy(ic);
+
+    ibr_pal_mem_stats_t mst;
+    ibr_pal_posix_mem_stats(pal_p, &mst);
+    CHECK(mst.fast_live_bytes == 0u && mst.large_live_bytes == 0u);
+    CHECK(ibr_pal_posix_open_file_count(pal_p) == 0u);
+    ibr_pal_posix_destroy(pal_p);
+    rm_rf(root_dir);
+}
+
 int main(void) {
     printf("Running weread-app Provider & rd_source_weread Dual-Entry Acceptance Suite...\n");
     RUN_TEST(test_auth_modal_and_corrupt_file_non_looping);
@@ -6577,6 +6689,7 @@ int main(void) {
     RUN_TEST(test_r2_p1_2_persisted_wrq2_reopen_online_and_offline);
     RUN_TEST(test_r2_p1_3_transient_failure_preserves_pending_anchor);
     RUN_TEST(test_r2_p2_1_corrupt_book_ikb_preserves_standalone_ikc);
+    RUN_TEST(test_batch_full_book_cache_and_cancel);
 
     if (g_tests_failed > 0) {
         fprintf(stderr, "FAILED: %d / %d test groups failed\n", g_tests_failed, g_tests_run);

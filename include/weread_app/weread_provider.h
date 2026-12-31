@@ -39,7 +39,11 @@ typedef enum {
     WRA_ACT_LOGIN_CANCEL        = 13,
     WRA_ACT_CONFLICT_USE_CLOUD  = 14,
     WRA_ACT_CONFLICT_KEEP_LOCAL = 15,
-    WRA_ACT_CONFLICT_DISMISS    = 16
+    WRA_ACT_CONFLICT_DISMISS    = 16,
+    WRA_ACT_CACHE_ALL           = 17,
+    WRA_ACT_CACHE_NEXT20        = 18,
+    WRA_ACT_CACHE_CANCEL        = 19,
+    WRA_ACT_BATCH_DONE          = 20
 } wra_action_id_t;
 
 typedef struct {
