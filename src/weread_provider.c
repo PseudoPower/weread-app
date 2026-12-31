@@ -343,6 +343,7 @@ typedef struct wra_ctx_s {
     uint64_t                  worker_prng_seq;
 
     wra_screen_t              screen;
+    char                      shelf_heading[128];
     char                      status_buf[160];
     char                      modal_body[192];
     rd_bitmap_t               qr_bmp;
@@ -424,10 +425,10 @@ static const ibr_action_item_t k_conflict_buttons[] = {
 };
 
 static const ibr_action_item_t k_shelf_toolbar[] = {
-    { WRA_ACT_REFRESH,    "刷新",     false },
-    { WRA_ACT_CACHE_MGR,  "目录/离线", false },
-    { WRA_ACT_SYNC_CLOUD, "同步进度", false },
-    { WRA_ACT_LOGOUT,     "账号",     false }
+    { WRA_ACT_REFRESH,    "刷新", false },
+    { WRA_ACT_CACHE_MGR,  "缓存", false },
+    { WRA_ACT_SYNC_CLOUD, "同步", false },
+    { WRA_ACT_LOGOUT,     "账号", false }
 };
 
 static const ibr_action_item_t k_catalog_toolbar[] = {
@@ -1635,7 +1636,20 @@ static bool wra_client_logged_in_locked(wra_ctx_t *ctx) {
 }
 
 static void update_shelf_status_text(wra_ctx_t *ctx) {
-    bool logged = wra_client_logged_in_locked(ctx);
+    bool logged = false;
+    ctx->ui_sess.user_name[0] = '\0';
+    if (ctx->client != NULL) {
+        wra_mutex_lock(&ctx->client_lock);
+        logged = wr_client_is_logged_in(ctx->client);
+        wr_client_get_session(ctx->client, &ctx->ui_sess);
+        wra_mutex_unlock(&ctx->client_lock);
+    }
+    if (ctx->ui_sess.user_name[0] != '\0') {
+        snprintf(ctx->shelf_heading, sizeof(ctx->shelf_heading),
+                 "%s 的书架", ctx->ui_sess.user_name);
+    } else {
+        snprintf(ctx->shelf_heading, sizeof(ctx->shelf_heading), "我的书架");
+    }
     const char *net_str = wra_is_online(ctx)
                         ? (logged ? "已登录" : "未登录")
                         : "离线书架";
@@ -4663,7 +4677,7 @@ static ikb_err_t wra_describe_view(void *raw_ctx, ibr_view_desc_t *out_view) {
     if (!logged_in && ctx->screen == WRA_SCREEN_AUTH_MODAL) {
         bool polling_now = wra_is_qr_polling_locked(ctx) || (ctx->qr_bmp.pixels != NULL);
         out_view->kind                    = IBR_VIEW_MODAL;
-        out_view->modal.title             = "微信读书";
+        out_view->modal.title             = polling_now ? "微信读书扫码登录" : "微信读书";
         out_view->modal.body              = ctx->modal_body;
         out_view->modal.center_image      = (ctx->qr_bmp.pixels != NULL) ? &ctx->qr_bmp : NULL;
         out_view->modal.progress_permille = -1;
@@ -4714,11 +4728,11 @@ static ikb_err_t wra_describe_view(void *raw_ctx, ibr_view_desc_t *out_view) {
         return IKB_OK;
     }
 
-    if (ctx->status_buf[0] == '\0') {
+    if (ctx->status_buf[0] == '\0' || ctx->shelf_heading[0] == '\0') {
         update_shelf_status_text(ctx);
     }
     out_view->kind                 = IBR_VIEW_LIST;
-    out_view->list.heading         = "微信读书 · 书架";
+    out_view->list.heading         = (ctx->shelf_heading[0] != '\0') ? ctx->shelf_heading : "我的书架";
     out_view->list.status_text     = ctx->status_buf;
     out_view->list.item_count      = ctx->shelf_count;
     out_view->list.with_covers     = true;
