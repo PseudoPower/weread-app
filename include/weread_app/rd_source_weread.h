@@ -32,16 +32,24 @@ typedef struct rd_source_weread_s rd_source_weread_t;
 
 typedef void (*rd_wr_lock_fn)(void *lock_ctx);
 
+typedef bool (*rd_wr_chapter_iter_fn)(uint32_t index,
+                                      wr_chapter_t *out_chapter,
+                                      rd_chapter_meta_t *out_meta,
+                                      bool *out_has_meta,
+                                      void *iter_ctx);
+
 typedef struct {
     const ibr_pal_t         *pal;
     wr_client_t             *client;
     const char              *account_vid;
     const wr_book_t         *book;
-    const wr_chapter_t      *chapters;
-    const rd_chapter_meta_t *initial_metas; /* optional cached sizes/flags, length chapter_count */
+    const wr_chapter_t      *chapters;        /* optional when chapter_iter != NULL */
+    const rd_chapter_meta_t *initial_metas;   /* optional cached sizes/flags, length chapter_count */
+    rd_wr_chapter_iter_fn    chapter_iter;    /* optional zero-copy feeder when chapters == NULL */
+    void                    *chapter_iter_ctx;
     uint32_t                 chapter_count;
-    const ikb_limits_t      *limits;        /* optional; NULL -> ikb_limits_default */
-    rd_wr_lock_fn            lock_client;   /* optional mutex around wr_client_t */
+    const ikb_limits_t      *limits;          /* optional; NULL -> ikb_limits_default */
+    rd_wr_lock_fn            lock_client;     /* optional mutex around wr_client_t */
     rd_wr_lock_fn            unlock_client;
     void                    *lock_ctx;
 } rd_source_weread_cfg_t;

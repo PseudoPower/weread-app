@@ -6670,6 +6670,263 @@ static void test_batch_full_book_cache_and_cancel(void) {
     rm_rf(root_dir);
 }
 
+/* -------------------------------------------------------------------------
+ * Test 19: Large Catalog (3,000 chapters) Under Tight Large-Heap Budget +
+ *          OOM Non-Truncation & User-Visible Error Status Feedback
+ * ------------------------------------------------------------------------- */
+typedef struct {
+    char    *chapters_json;
+    size_t   chapters_json_len;
+    uint32_t chapter_info_calls;
+} large_cat_http_t;
+
+static large_cat_http_t g_large_cat_http;
+
+static void *large_cat_http_create(void) { return &g_large_cat_http; }
+static void  large_cat_http_set_cancelled(void *ctx, bool cancelled) { (void)ctx; (void)cancelled; }
+static void  large_cat_http_destroy(void *ctx) { (void)ctx; }
+
+static wr_err_t large_cat_http_request(void *backend_ctx, const wr_http_req_t *req,
+                                       wr_http_on_header_cb on_header,
+                                       wr_http_on_body_cb on_body,
+                                       void *cb_ctx, wr_http_resp_t *resp) {
+    (void)on_header;
+    large_cat_http_t *st = (large_cat_http_t *)backend_ctx;
+    resp->status_code = 200;
+    if (strstr(req->url, "/book/chapterInfos") != NULL) {
+        st->chapter_info_calls++;
+        if (on_body != NULL && st->chapters_json != NULL) {
+            if (!on_body((const uint8_t *)st->chapters_json, st->chapters_json_len, cb_ctx)) {
+                return WR_ERR_ABORTED;
+            }
+        }
+        return WR_OK;
+    }
+    if (strstr(req->url, "/book/getProgress") != NULL || strstr(req->url, "/book/read") != NULL) {
+        const char *b = "{\"book\":null}";
+        if (on_body != NULL) {
+            (void)on_body((const uint8_t *)b, strlen(b), cb_ctx);
+        }
+        return WR_OK;
+    }
+    resp->status_code = 404;
+    return WR_OK;
+}
+
+static const wra_http_backend_t k_large_cat_http = {
+    large_cat_http_create,
+    large_cat_http_request,
+    large_cat_http_set_cancelled,
+    large_cat_http_destroy
+};
+
+static char *build_large_chapters_json(const char *book_id, uint32_t count, size_t *out_len) {
+    size_t cap = (size_t)count * 128u + 256u;
+    char *buf = (char *)malloc(cap);
+    if (buf == NULL) return NULL;
+    size_t off = (size_t)snprintf(buf, cap, "{\"data\":[{\"bookId\":\"%s\",\"synckey\":9,\"updated\":[",
+                                  book_id);
+    for (uint32_t i = 0u; i < count; i++) {
+        int n = snprintf(buf + off, cap - off,
+                         "%s{\"chapterUid\":%u,\"chapterIdx\":%u,\"level\":1,"
+                         "\"wordCount\":2800,\"paid\":%s,\"title\":\"第%u章 末日家园测试章节\"}",
+                         (i > 0u) ? "," : "",
+                         (unsigned)(i + 1u),
+                         (unsigned)(i + 1u),
+                         (i >= 50u) ? "true" : "false",
+                         (unsigned)(i + 1u));
+        if (n <= 0 || (size_t)n >= cap - off) {
+            free(buf);
+            return NULL;
+        }
+        off += (size_t)n;
+    }
+    int tail = snprintf(buf + off, cap - off, "]}]}");
+    if (tail <= 0 || (size_t)tail >= cap - off) {
+        free(buf);
+        return NULL;
+    }
+    off += (size_t)tail;
+    *out_len = off;
+    return buf;
+}
+
+static void test_large_catalog_tight_memory_and_oom_feedback(void) {
+    enum { N = 3000u };
+    memset(&g_large_cat_http, 0, sizeof(g_large_cat_http));
+    g_large_cat_http.chapters_json = build_large_chapters_json("LARGE_3000", N,
+                                                               &g_large_cat_http.chapters_json_len);
+    CHECK(g_large_cat_http.chapters_json != NULL);
+
+    /* Phase A: 3,000-chapter book under a strict 1.5 MiB large-heap budget */
+    {
+        char root_dir[512], cache_dir[560];
+        make_temp_dir("large_cat_ok", root_dir, sizeof(root_dir));
+        snprintf(cache_dir, sizeof(cache_dir), "%s/cache", root_dir);
+        CHECK(mkdir(cache_dir, 0755) == 0);
+        CHECK(populate_offline_weread_fixture(cache_dir));
+
+        wr_hal_t ihal;
+        wr_client_t *ic = open_inspector_client(cache_dir, &ihal);
+        CHECK(ic != NULL);
+
+        wr_book_t big;
+        memset(&big, 0, sizeof(big));
+        snprintf(big.book_id, sizeof(big.book_id), "%s", "LARGE_3000");
+        snprintf(big.title, sizeof(big.title), "%s", "末日家园");
+        snprintf(big.format_str, sizeof(big.format_str), "%s", "txt");
+        big.format       = WR_FORMAT_TXT;
+        big.version      = 3;
+        big.chapter_size = (int32_t)N;
+        CHECK(wr_store_save_shelf(ic, &big, 1u) == WR_OK);
+
+        weread_provider_set_http_backend(&k_large_cat_http);
+
+        ibr_pal_posix_cfg_t pcfg;
+        ibr_pal_posix_cfg_default(&pcfg, IBR_PROFILE_S31);
+        pcfg.network_online    = true;
+        pcfg.manual_io_mode    = true;
+        pcfg.large_quota_bytes = 1536u * 1024u; /* 1.5 MiB hard cap (old code needed > 7.5 MiB!) */
+        ibr_pal_posix_t *pal_p = NULL;
+        ibr_pal_t pal;
+        CHECK(ibr_pal_posix_init(&pal_p, &pcfg, &pal) == IKB_OK);
+
+        ibr_shell_cfg_t scfg;
+        ibr_shell_cfg_default(&scfg);
+        scfg.pal              = &pal;
+        scfg.cache_dir        = cache_dir;
+        scfg.enable_prerender = false;
+        ibr_shell_t *shell = NULL;
+        CHECK(ibr_shell_create(&shell, &scfg) == IKB_OK);
+
+        const ibr_provider_t *prov = weread_provider_get();
+        void *pctx = NULL;
+        CHECK(ibr_shell_add_provider(shell, prov, &pctx) == IKB_OK);
+        CHECK(ibr_shell_present_if_needed(shell) == IKB_OK);
+
+        /* First tap: fetches 3000 chapters over HTTP, stream-saves toc.jsonl, opens reader */
+        CHECK(prov->on_select_item(pctx, 0u) == IKB_OK);
+        CHECK(g_large_cat_http.chapter_info_calls == 1u);
+
+        char toc_path[512];
+        struct stat st;
+        CHECK(wr_store_toc_path(ic, &big, toc_path, sizeof(toc_path)) == WR_OK);
+        CHECK(stat(toc_path, &st) == 0 && st.st_size > 0);
+
+        /* Verify peak large allocation stayed well under 1.2 MiB */
+        ibr_pal_mem_stats_t mst;
+        ibr_pal_posix_mem_stats(pal_p, &mst);
+        printf("    [LargeCat-3K] large_peak_bytes=%zu KiB\n", mst.large_peak_bytes / 1024u);
+        CHECK(mst.large_peak_bytes < 1200u * 1024u);
+        CHECK(mst.large_oom_count == 0u);
+
+        /* Return to catalog: verify all 3,000 items & 0 extra network chapterInfos calls */
+        CHECK(prov->on_action(pctx, WRA_ACT_CACHE_MGR) == IKB_OK);
+        CHECK(g_large_cat_http.chapter_info_calls == 1u);
+        ibr_view_desc_t vd;
+        CHECK(prov->describe_view(pctx, &vd) == IKB_OK && vd.kind == IBR_VIEW_LIST);
+        CHECK(vd.list.item_count == N);
+        ibr_list_item_t last_item;
+        CHECK(vd.list.get_item(pctx, N - 1u, &last_item));
+        CHECK(last_item.title != NULL && strstr(last_item.title, "第3000章") != NULL);
+
+        /* Close & reopen a fresh provider from local toc.jsonl (offline) -> still < 1.2 MiB */
+        CHECK(ibr_shell_remove_provider(shell, prov) == IKB_OK);
+        ibr_shell_destroy(shell);
+        ibr_pal_posix_mem_stats(pal_p, &mst);
+        CHECK(mst.fast_live_bytes == 0u && mst.large_live_bytes == 0u);
+        ibr_pal_posix_destroy(pal_p);
+
+        pcfg.network_online = false;
+        CHECK(ibr_pal_posix_init(&pal_p, &pcfg, &pal) == IKB_OK);
+        scfg.pal = &pal;
+        CHECK(ibr_shell_create(&shell, &scfg) == IKB_OK);
+        pctx = NULL;
+        CHECK(ibr_shell_add_provider(shell, prov, &pctx) == IKB_OK);
+        CHECK(ibr_shell_present_if_needed(shell) == IKB_OK);
+        CHECK(prov->on_select_item(pctx, 0u) == IKB_OK);
+        CHECK(g_large_cat_http.chapter_info_calls == 1u);
+
+        CHECK(ibr_shell_remove_provider(shell, prov) == IKB_OK);
+        ibr_shell_destroy(shell);
+        wr_client_destroy(ic);
+        ibr_pal_posix_mem_stats(pal_p, &mst);
+        CHECK(mst.fast_live_bytes == 0u && mst.large_live_bytes == 0u);
+        CHECK(ibr_pal_posix_open_file_count(pal_p) == 0u);
+        ibr_pal_posix_destroy(pal_p);
+        weread_provider_set_http_backend(NULL);
+        rm_rf(root_dir);
+    }
+
+    /* Phase B: Starved large_quota (48 KiB) -> OOM must NOT return IKB_OK with truncated catalog
+     * and MUST populate status_text with a clear error message. */
+    {
+        char root_dir[512], cache_dir[560];
+        make_temp_dir("large_cat_oom", root_dir, sizeof(root_dir));
+        snprintf(cache_dir, sizeof(cache_dir), "%s/cache", root_dir);
+        CHECK(mkdir(cache_dir, 0755) == 0);
+        CHECK(populate_offline_weread_fixture(cache_dir));
+
+        wr_hal_t ihal;
+        wr_client_t *ic = open_inspector_client(cache_dir, &ihal);
+        CHECK(ic != NULL);
+
+        wr_book_t big;
+        memset(&big, 0, sizeof(big));
+        snprintf(big.book_id, sizeof(big.book_id), "%s", "LARGE_3000");
+        snprintf(big.title, sizeof(big.title), "%s", "末日家园");
+        snprintf(big.format_str, sizeof(big.format_str), "%s", "txt");
+        big.format       = WR_FORMAT_TXT;
+        big.version      = 3;
+        big.chapter_size = (int32_t)N;
+        CHECK(wr_store_save_shelf(ic, &big, 1u) == WR_OK);
+
+        weread_provider_set_http_backend(&k_large_cat_http);
+
+        ibr_pal_posix_cfg_t pcfg;
+        ibr_pal_posix_cfg_default(&pcfg, IBR_PROFILE_S31);
+        pcfg.network_online    = true;
+        pcfg.manual_io_mode    = true;
+        /* Leave enough headroom for the S31 framebuffer + shelf, but not enough for 3,000 chapters */
+        pcfg.large_quota_bytes = 640u * 1024u;
+        ibr_pal_posix_t *pal_p = NULL;
+        ibr_pal_t pal;
+        CHECK(ibr_pal_posix_init(&pal_p, &pcfg, &pal) == IKB_OK);
+
+        ibr_shell_cfg_t scfg;
+        ibr_shell_cfg_default(&scfg);
+        scfg.pal              = &pal;
+        scfg.cache_dir        = cache_dir;
+        scfg.enable_prerender = false;
+        ibr_shell_t *shell = NULL;
+        CHECK(ibr_shell_create(&shell, &scfg) == IKB_OK);
+
+        const ibr_provider_t *prov = weread_provider_get();
+        void *pctx = NULL;
+        CHECK(ibr_shell_add_provider(shell, prov, &pctx) == IKB_OK);
+        CHECK(ibr_shell_present_if_needed(shell) == IKB_OK);
+
+        CHECK(prov->on_select_item(pctx, 0u) == IKB_ERR_NOMEM);
+        ibr_view_desc_t vd;
+        CHECK(prov->describe_view(pctx, &vd) == IKB_OK && vd.kind == IBR_VIEW_LIST);
+        CHECK(vd.list.status_text != NULL && strstr(vd.list.status_text, "内存不足") != NULL);
+
+        CHECK(ibr_shell_remove_provider(shell, prov) == IKB_OK);
+        ibr_shell_destroy(shell);
+        wr_client_destroy(ic);
+        ibr_pal_mem_stats_t mst;
+        ibr_pal_posix_mem_stats(pal_p, &mst);
+        CHECK(mst.fast_live_bytes == 0u && mst.large_live_bytes == 0u);
+        CHECK(ibr_pal_posix_open_file_count(pal_p) == 0u);
+        ibr_pal_posix_destroy(pal_p);
+        weread_provider_set_http_backend(NULL);
+        rm_rf(root_dir);
+    }
+
+    free(g_large_cat_http.chapters_json);
+    g_large_cat_http.chapters_json = NULL;
+}
+
 int main(void) {
     printf("Running weread-app Provider & rd_source_weread Dual-Entry Acceptance Suite...\n");
     RUN_TEST(test_auth_modal_and_corrupt_file_non_looping);
@@ -6690,6 +6947,7 @@ int main(void) {
     RUN_TEST(test_r2_p1_3_transient_failure_preserves_pending_anchor);
     RUN_TEST(test_r2_p2_1_corrupt_book_ikb_preserves_standalone_ikc);
     RUN_TEST(test_batch_full_book_cache_and_cancel);
+    RUN_TEST(test_large_catalog_tight_memory_and_oom_feedback);
 
     if (g_tests_failed > 0) {
         fprintf(stderr, "FAILED: %d / %d test groups failed\n", g_tests_failed, g_tests_run);

@@ -8,12 +8,21 @@
 #error "weread-app requires libweread built with WR_WITH_IKB enabled"
 #endif
 
+#define RD_WR_STR_EMPTY UINT32_MAX
+#define RD_WR_VIEW_RING_SLOTS 4u
+
 typedef struct {
-    wr_chapter_t ch;
-    uint32_t     text_raw_size;
-    uint16_t     ikc_flags;
-    bool         known_ready;
-    ikb_err_t    last_err;
+    int32_t   chapter_uid;
+    int32_t   chapter_idx;
+    int32_t   level;
+    int32_t   word_count;
+    uint32_t  title_off;      /* offset into src->str_pool, or RD_WR_STR_EMPTY */
+    uint32_t  tar_off;        /* offset into src->str_pool, or RD_WR_STR_EMPTY */
+    uint32_t  text_raw_size;
+    uint16_t  ikc_flags;
+    uint8_t   paid;
+    uint8_t   known_ready;
+    ikb_err_t last_err;
 } rd_wr_entry_t;
 
 typedef struct rd_wr_handle_s {
@@ -42,6 +51,11 @@ struct rd_source_weread_s {
     bool                entries_from_large;
     uint32_t            chapter_count;
 
+    char               *str_pool;
+    bool                str_pool_from_large;
+    size_t              str_pool_len;
+    size_t              str_pool_cap;
+
     rd_wr_handle_t     *open_head;
     size_t              open_count;
 
@@ -51,6 +65,8 @@ struct rd_source_weread_s {
     /* Heap-resident scratch buffers keep every function stack frame < 512 B */
     wr_ikc_resolved_t   scratch_res;
     wr_session_t        scratch_sess;
+    wr_chapter_t        view_ring[RD_WR_VIEW_RING_SLOTS];
+    uint8_t             view_ring_next;
 };
 
 static void *src_fast_alloc(const ibr_pal_t *pal, size_t sz) {
@@ -87,6 +103,75 @@ static void src_entries_free(const ibr_pal_t *pal, void *ptr, bool from_large) {
     } else {
         src_fast_free(pal, ptr);
     }
+}
+
+static bool src_str_pool_add(rd_source_weread_t *src, const char *s, size_t max_len,
+                             uint32_t *out_off) {
+    *out_off = RD_WR_STR_EMPTY;
+    if (s == NULL || s[0] == '\0') {
+        return true;
+    }
+    size_t slen = 0u;
+    while (slen + 1u < max_len && s[slen] != '\0') {
+        slen++;
+    }
+    if (slen == 0u) {
+        return true;
+    }
+    size_t need = slen + 1u;
+    if (need > SIZE_MAX - src->str_pool_len) {
+        return false;
+    }
+    if (src->str_pool_len + need > src->str_pool_cap) {
+        size_t ncap = (src->str_pool_cap == 0u) ? 1024u : src->str_pool_cap;
+        while (ncap < src->str_pool_len + need) {
+            if (ncap > SIZE_MAX / 2u) {
+                ncap = src->str_pool_len + need;
+                break;
+            }
+            ncap *= 2u;
+        }
+        bool nlarge = false;
+        char *np = (char *)src_entries_alloc(src->pal, ncap, &nlarge);
+        if (np == NULL) {
+            return false;
+        }
+        if (src->str_pool_len > 0u) {
+            memcpy(np, src->str_pool, src->str_pool_len);
+        }
+        src_entries_free(src->pal, src->str_pool, src->str_pool_from_large);
+        src->str_pool            = np;
+        src->str_pool_from_large = nlarge;
+        src->str_pool_cap        = ncap;
+    }
+    if (src->str_pool_len >= (size_t)RD_WR_STR_EMPTY) {
+        return false;
+    }
+    *out_off = (uint32_t)src->str_pool_len;
+    memcpy(src->str_pool + src->str_pool_len, s, slen);
+    src->str_pool[src->str_pool_len + slen] = '\0';
+    src->str_pool_len += need;
+    return true;
+}
+
+static const wr_chapter_t *src_materialize_entry_view(const rd_source_weread_t *src,
+                                                      const rd_wr_entry_t *e) {
+    rd_source_weread_t *msrc = (rd_source_weread_t *)src;
+    wr_chapter_t *slot = &msrc->view_ring[msrc->view_ring_next];
+    msrc->view_ring_next = (uint8_t)((msrc->view_ring_next + 1u) % RD_WR_VIEW_RING_SLOTS);
+    memset(slot, 0, sizeof(*slot));
+    slot->chapter_uid = e->chapter_uid;
+    slot->chapter_idx = e->chapter_idx;
+    slot->level       = e->level;
+    slot->word_count  = e->word_count;
+    slot->paid        = (e->paid != 0u);
+    if (e->title_off != RD_WR_STR_EMPTY && src->str_pool != NULL) {
+        snprintf(slot->title, sizeof(slot->title), "%s", src->str_pool + e->title_off);
+    }
+    if (e->tar_off != RD_WR_STR_EMPTY && src->str_pool != NULL) {
+        snprintf(slot->tar, sizeof(slot->tar), "%s", src->str_pool + e->tar_off);
+    }
+    return slot;
 }
 
 static void src_client_lock(const rd_source_weread_t *src) {
@@ -265,11 +350,11 @@ static ikb_err_t wr_src_chapter_meta(void *ctx, uint32_t index, rd_chapter_meta_
     }
     memset(out, 0, sizeof(*out));
     const rd_wr_entry_t *e = &src->entries[index];
-    out->chapter_uid = (uint32_t)e->ch.chapter_uid;
+    out->chapter_uid = (uint32_t)e->chapter_uid;
     if (e->text_raw_size > 0u) {
         out->text_raw_size = e->text_raw_size;
-    } else if (e->ch.word_count > 0) {
-        uint64_t est = (uint64_t)(uint32_t)e->ch.word_count * 3ull;
+    } else if (e->word_count > 0) {
+        uint64_t est = (uint64_t)(uint32_t)e->word_count * 3ull;
         out->text_raw_size = (est > (uint64_t)WR_SYNC_MAX_TEXT_BYTES)
                            ? WR_SYNC_MAX_TEXT_BYTES
                            : (uint32_t)est;
@@ -277,7 +362,7 @@ static ikb_err_t wr_src_chapter_meta(void *ctx, uint32_t index, rd_chapter_meta_
         out->text_raw_size = 0u;
     }
     out->flags   = e->ikc_flags;
-    out->missing = !e->known_ready;
+    out->missing = (e->known_ready == 0u);
     return IKB_OK;
 }
 
@@ -298,7 +383,7 @@ static ikb_err_t wr_src_open_chapter(void *ctx, uint32_t index, ikc_reader_t *ou
     }
 
     rd_wr_entry_t *e = &src->entries[index];
-    int32_t uid      = e->ch.chapter_uid;
+    int32_t uid      = e->chapter_uid;
     if (uid < 0) {
         record_chapter_err(src, e, 0u, IKB_ERR_FORMAT);
         return IKB_ERR_FORMAT;
@@ -327,7 +412,7 @@ static ikb_err_t wr_src_open_chapter(void *ctx, uint32_t index, ikc_reader_t *ou
 
     if (!wr_ikc_resolved_is_ready(&src->scratch_res)) {
         src_client_unlock(src);
-        e->known_ready = false;
+        e->known_ready = 0u;
         e->last_err    = IKB_OK;
         return IKB_ERR_NOT_FOUND;
     }
@@ -374,7 +459,7 @@ static ikb_err_t wr_src_open_chapter(void *ctx, uint32_t index, ikc_reader_t *ou
 
     e->text_raw_size = (raw_sz > 0u) ? raw_sz : out_ch->hdr.text_raw_size;
     e->ikc_flags     = (ikc_fl != 0u) ? ikc_fl : out_ch->hdr.flags;
-    e->known_ready   = true;
+    e->known_ready   = 1u;
     e->last_err      = IKB_OK;
     return IKB_OK;
 }
@@ -409,7 +494,8 @@ ikb_err_t rd_source_weread_create(rd_source_weread_t **out_src,
     if (out_src == NULL || cfg == NULL || out_rd_source == NULL
         || cfg->pal == NULL || cfg->client == NULL || cfg->book == NULL
         || cfg->book->book_id[0] == '\0'
-        || cfg->chapters == NULL || cfg->chapter_count == 0u
+        || (cfg->chapters == NULL && cfg->chapter_iter == NULL)
+        || cfg->chapter_count == 0u
         || cfg->chapter_count > (uint32_t)WR_SYNC_MAX_CHAPTERS
         || cfg->pal->fast_alloc.alloc == NULL || cfg->pal->fast_alloc.free == NULL) {
         return IKB_ERR_INVALID_ARG;
@@ -422,6 +508,7 @@ ikb_err_t rd_source_weread_create(rd_source_weread_t **out_src,
         return IKB_ERR_NOMEM;
     }
     memset(src, 0, sizeof(*src));
+    src->pal = cfg->pal;
 
     size_t entries_bytes = (size_t)cfg->chapter_count * sizeof(rd_wr_entry_t);
     bool from_large = false;
@@ -431,30 +518,82 @@ ikb_err_t rd_source_weread_create(rd_source_weread_t **out_src,
         return IKB_ERR_NOMEM;
     }
     memset(entries, 0, entries_bytes);
+    src->entries            = entries;
+    src->entries_from_large = from_large;
+
+    /* Pre-size string pool modestly (~32 B/chapter) so large books avoid repeated copies */
+    size_t init_pool = (size_t)cfg->chapter_count * 32u;
+    if (init_pool < 1024u) {
+        init_pool = 1024u;
+    }
+    if (init_pool > 256u * 1024u) {
+        init_pool = 256u * 1024u;
+    }
+    bool pool_large = false;
+    char *pool = (char *)src_entries_alloc(cfg->pal, init_pool, &pool_large);
+    if (pool != NULL) {
+        src->str_pool            = pool;
+        src->str_pool_from_large = pool_large;
+        src->str_pool_cap        = init_pool;
+    }
 
     for (uint32_t i = 0u; i < cfg->chapter_count; i++) {
-        if (cfg->chapters[i].chapter_uid < 0) {
+        const wr_chapter_t *ch = NULL;
+        rd_chapter_meta_t iter_meta;
+        bool has_iter_meta = false;
+        if (cfg->chapters != NULL) {
+            ch = &cfg->chapters[i];
+        } else {
+            memset(&src->view_ring[0], 0, sizeof(src->view_ring[0]));
+            memset(&iter_meta, 0, sizeof(iter_meta));
+            if (!cfg->chapter_iter(i, &src->view_ring[0], &iter_meta, &has_iter_meta,
+                                   cfg->chapter_iter_ctx)) {
+                src_entries_free(cfg->pal, src->str_pool, src->str_pool_from_large);
+                src_entries_free(cfg->pal, entries, from_large);
+                src_fast_free(cfg->pal, src);
+                return IKB_ERR_INVALID_ARG;
+            }
+            ch = &src->view_ring[0];
+        }
+        if (ch->chapter_uid < 0) {
+            src_entries_free(cfg->pal, src->str_pool, src->str_pool_from_large);
             src_entries_free(cfg->pal, entries, from_large);
             src_fast_free(cfg->pal, src);
             return IKB_ERR_INVALID_ARG;
         }
-        entries[i].ch       = cfg->chapters[i];
-        entries[i].last_err = IKB_OK;
+        entries[i].chapter_uid = ch->chapter_uid;
+        entries[i].chapter_idx = ch->chapter_idx;
+        entries[i].level       = ch->level;
+        entries[i].word_count  = ch->word_count;
+        entries[i].paid        = ch->paid ? 1u : 0u;
+        entries[i].title_off   = RD_WR_STR_EMPTY;
+        entries[i].tar_off     = RD_WR_STR_EMPTY;
+        entries[i].last_err    = IKB_OK;
+
+        if (!src_str_pool_add(src, ch->title, sizeof(ch->title), &entries[i].title_off)
+            || !src_str_pool_add(src, ch->tar, sizeof(ch->tar), &entries[i].tar_off)) {
+            src_entries_free(cfg->pal, src->str_pool, src->str_pool_from_large);
+            src_entries_free(cfg->pal, entries, from_large);
+            src_fast_free(cfg->pal, src);
+            return IKB_ERR_NOMEM;
+        }
+
         if (cfg->initial_metas != NULL) {
             entries[i].text_raw_size = cfg->initial_metas[i].text_raw_size;
             entries[i].ikc_flags     = cfg->initial_metas[i].flags;
-            entries[i].known_ready   = !cfg->initial_metas[i].missing;
+            entries[i].known_ready   = cfg->initial_metas[i].missing ? 0u : 1u;
+        } else if (has_iter_meta) {
+            entries[i].text_raw_size = iter_meta.text_raw_size;
+            entries[i].ikc_flags     = iter_meta.flags;
+            entries[i].known_ready   = iter_meta.missing ? 0u : 1u;
         }
     }
 
-    src->pal                = cfg->pal;
     src->client             = cfg->client;
     src->book               = *cfg->book;
     src->lock_client        = cfg->lock_client;
     src->unlock_client      = cfg->unlock_client;
     src->lock_ctx           = cfg->lock_ctx;
-    src->entries            = entries;
-    src->entries_from_large = from_large;
     src->chapter_count      = cfg->chapter_count;
     src->last_err           = IKB_OK;
 
@@ -499,6 +638,7 @@ void rd_source_weread_destroy(rd_source_weread_t *src) {
         close_and_free_handle(src, src->open_head);
     }
     const ibr_pal_t *pal = src->pal;
+    src_entries_free(pal, src->str_pool, src->str_pool_from_large);
     src_entries_free(pal, src->entries, src->entries_from_large);
     src_fast_free(pal, src);
 }
@@ -529,7 +669,7 @@ const wr_chapter_t *rd_source_weread_chapter_at(const rd_source_weread_t *src,
     if (src == NULL || index >= src->chapter_count) {
         return NULL;
     }
-    return &src->entries[index].ch;
+    return src_materialize_entry_view(src, &src->entries[index]);
 }
 
 const wr_chapter_t *rd_source_weread_find_uid(const rd_source_weread_t *src,
@@ -539,11 +679,11 @@ const wr_chapter_t *rd_source_weread_find_uid(const rd_source_weread_t *src,
         return NULL;
     }
     for (uint32_t i = 0u; i < src->chapter_count; i++) {
-        if ((uint32_t)src->entries[i].ch.chapter_uid == chapter_uid) {
+        if ((uint32_t)src->entries[i].chapter_uid == chapter_uid) {
             if (out_index != NULL) {
                 *out_index = i;
             }
-            return &src->entries[i].ch;
+            return src_materialize_entry_view(src, &src->entries[i]);
         }
     }
     return NULL;
@@ -555,7 +695,7 @@ ikb_err_t rd_source_weread_chapter_error(const rd_source_weread_t *src,
         return IKB_ERR_INVALID_ARG;
     }
     for (uint32_t i = 0u; i < src->chapter_count; i++) {
-        if ((uint32_t)src->entries[i].ch.chapter_uid == chapter_uid) {
+        if ((uint32_t)src->entries[i].chapter_uid == chapter_uid) {
             return src->entries[i].last_err;
         }
     }
@@ -569,7 +709,7 @@ void rd_source_weread_set_chapter_error(rd_source_weread_t *src,
         return;
     }
     for (uint32_t i = 0u; i < src->chapter_count; i++) {
-        if ((uint32_t)src->entries[i].ch.chapter_uid == chapter_uid) {
+        if ((uint32_t)src->entries[i].chapter_uid == chapter_uid) {
             src->entries[i].last_err = err;
         }
     }
@@ -588,7 +728,7 @@ void rd_source_weread_clear_chapter_error(rd_source_weread_t *src,
         return;
     }
     for (uint32_t i = 0u; i < src->chapter_count; i++) {
-        if ((uint32_t)src->entries[i].ch.chapter_uid == chapter_uid) {
+        if ((uint32_t)src->entries[i].chapter_uid == chapter_uid) {
             src->entries[i].last_err = IKB_OK;
         }
     }

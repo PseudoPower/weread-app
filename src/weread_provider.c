@@ -195,17 +195,43 @@ typedef struct {
     const char           *badge_str;
 } wra_shelf_item_t;
 
+#define WRA_CAT_STR_EMPTY UINT32_MAX
+
 typedef struct {
-    wr_chapter_t    ch;
+    int32_t         chapter_uid;
+    int32_t         chapter_idx;
+    int32_t         level;
+    int32_t         word_count;
+    uint32_t        title_off;   /* offset in ctx->cat_str_pool, WRA_CAT_STR_EMPTY if empty */
+    uint32_t        tar_off;     /* offset in ctx->cat_str_pool, WRA_CAT_STR_EMPTY if empty */
     uint8_t         indent;
+    bool            paid;
     wr_ikc_source_t src_state;
     uint32_t        text_raw_size;
     uint16_t        ikc_flags;
     bool            corrupt;
     ikb_err_t       init_err;
-    char            meta_buf[24];
+    char            meta_buf[16];
     const char     *badge_str;
 } wra_cat_item_t;
+
+typedef struct {
+    int32_t  chapter_uid;
+    int32_t  chapter_idx;
+    int32_t  level;
+    int32_t  word_count;
+    uint32_t title_off;
+    uint32_t tar_off;
+    bool     paid;
+} wra_batch_entry_t;
+
+typedef struct {
+    wra_batch_entry_t *items;
+    uint32_t           count;
+    char              *str_pool;
+    size_t             str_len;
+    size_t             str_cap;
+} wra_batch_list_t;
 
 struct wra_ctx_s;
 
@@ -234,10 +260,9 @@ typedef struct {
             wr_session_t seed_sess;
         } shelf;
         struct {
-            wr_book_t     book;
-            wr_chapter_t *chapters;
-            uint32_t      chapter_count;
-            uint64_t      batch_epoch;
+            wr_book_t         book;
+            wra_batch_list_t *list;
+            uint64_t          batch_epoch;
         } batch;
     } u;
 } wra_job_slot_t;
@@ -403,6 +428,10 @@ typedef struct wra_ctx_s {
     wra_cat_item_t           *cat_items;
     uint32_t                  cat_count;
     uint32_t                  cat_cap;
+    char                     *cat_str_pool;
+    size_t                    cat_str_len;
+    size_t                    cat_str_cap;
+    bool                      cat_oom;
     bool                      cat_toc_stat_valid;
     int64_t                   cat_toc_size;
     int64_t                   cat_toc_mtime;
@@ -1557,9 +1586,14 @@ static void free_catalog_items(wra_ctx_t *ctx) {
         return;
     }
     wra_large_free(&ctx->host, ctx->cat_items);
+    wra_large_free(&ctx->host, ctx->cat_str_pool);
     ctx->cat_items          = NULL;
     ctx->cat_count          = 0u;
     ctx->cat_cap            = 0u;
+    ctx->cat_str_pool       = NULL;
+    ctx->cat_str_len        = 0u;
+    ctx->cat_str_cap        = 0u;
+    ctx->cat_oom            = false;
     ctx->cat_toc_stat_valid = false;
     ctx->cat_toc_size       = 0;
     ctx->cat_toc_mtime      = 0;
@@ -2331,16 +2365,186 @@ static void reload_shelf_from_disk(wra_ctx_t *ctx) {
     update_shelf_status_text(ctx);
 }
 
+static const char *wra_cat_str(const wra_ctx_t *ctx, uint32_t off) {
+    if (ctx == NULL || ctx->cat_str_pool == NULL || off == WRA_CAT_STR_EMPTY
+        || (size_t)off >= ctx->cat_str_len) {
+        return "";
+    }
+    return ctx->cat_str_pool + off;
+}
+
+static bool wra_pool_append_str(const ibr_host_t *host,
+                                char **pool, size_t *len, size_t *cap,
+                                const char *s, size_t max_len, uint32_t *out_off) {
+    *out_off = WRA_CAT_STR_EMPTY;
+    if (s == NULL || s[0] == '\0') {
+        return true;
+    }
+    size_t slen = 0u;
+    while (slen + 1u < max_len && s[slen] != '\0') {
+        slen++;
+    }
+    if (slen == 0u) {
+        return true;
+    }
+    size_t need = slen + 1u;
+    if (need > SIZE_MAX - *len) {
+        return false;
+    }
+    if (*len + need > *cap) {
+        size_t ncap = (*cap == 0u) ? 4096u : *cap;
+        while (ncap < *len + need) {
+            if (ncap > SIZE_MAX / 2u) {
+                ncap = *len + need;
+                break;
+            }
+            ncap *= 2u;
+        }
+        char *np = (char *)wra_large_alloc(host, ncap);
+        if (np == NULL) {
+            return false;
+        }
+        if (*len > 0u && *pool != NULL) {
+            memcpy(np, *pool, *len);
+        }
+        wra_large_free(host, *pool);
+        *pool = np;
+        *cap  = ncap;
+    }
+    if (*len >= (size_t)WRA_CAT_STR_EMPTY) {
+        return false;
+    }
+    *out_off = (uint32_t)(*len);
+    memcpy(*pool + *len, s, slen);
+    (*pool)[*len + slen] = '\0';
+    *len += need;
+    return true;
+}
+
+static void wra_cat_reserve(wra_ctx_t *ctx, int32_t hint_count) {
+    if (ctx == NULL || hint_count <= 0 || ctx->cat_cap > 0u) {
+        return;
+    }
+    uint32_t want = (uint32_t)hint_count;
+    if (want > (uint32_t)WR_SYNC_MAX_CHAPTERS) {
+        want = (uint32_t)WR_SYNC_MAX_CHAPTERS;
+    }
+    wra_cat_item_t *ni = (wra_cat_item_t *)wra_large_alloc(&ctx->host,
+                                                           (size_t)want * sizeof(*ni));
+    if (ni != NULL) {
+        ctx->cat_items = ni;
+        ctx->cat_cap   = want;
+    }
+    size_t str_hint = (size_t)want * 36u;
+    if (str_hint < 4096u) {
+        str_hint = 4096u;
+    }
+    if (str_hint > 256u * 1024u) {
+        str_hint = 256u * 1024u;
+    }
+    char *sp = (char *)wra_large_alloc(&ctx->host, str_hint);
+    if (sp != NULL) {
+        ctx->cat_str_pool = sp;
+        ctx->cat_str_cap  = str_hint;
+    }
+}
+
+static void wra_cat_item_to_chapter(const wra_ctx_t *ctx, const wra_cat_item_t *it,
+                                    wr_chapter_t *out) {
+    memset(out, 0, sizeof(*out));
+    if (it == NULL) {
+        return;
+    }
+    out->chapter_uid = it->chapter_uid;
+    out->chapter_idx = it->chapter_idx;
+    out->level       = it->level;
+    out->word_count  = it->word_count;
+    out->paid        = it->paid;
+    wra_copy_str(out->title, sizeof(out->title), wra_cat_str(ctx, it->title_off));
+    wra_copy_str(out->tar, sizeof(out->tar), wra_cat_str(ctx, it->tar_off));
+}
+
+static bool wra_cat_stream_iter_cb(size_t index, wr_chapter_t *out, void *raw) {
+    const wra_ctx_t *ctx = (const wra_ctx_t *)raw;
+    if (ctx == NULL || out == NULL || index >= (size_t)ctx->cat_count) {
+        return false;
+    }
+    wra_cat_item_to_chapter(ctx, &ctx->cat_items[index], out);
+    return true;
+}
+
+static bool wra_open_cat_iter_cb(uint32_t index, wr_chapter_t *out_chapter,
+                                 rd_chapter_meta_t *out_meta, bool *out_has_meta,
+                                 void *raw) {
+    const wra_ctx_t *ctx = (const wra_ctx_t *)raw;
+    if (ctx == NULL || out_chapter == NULL || index >= ctx->cat_count) {
+        return false;
+    }
+    const wra_cat_item_t *cit = &ctx->cat_items[index];
+    wra_cat_item_to_chapter(ctx, cit, out_chapter);
+    if (out_meta != NULL) {
+        memset(out_meta, 0, sizeof(*out_meta));
+        out_meta->chapter_uid   = (uint32_t)cit->chapter_uid;
+        out_meta->text_raw_size = cit->text_raw_size;
+        out_meta->flags         = cit->ikc_flags;
+        out_meta->missing       = !(cit->src_state == WR_IKC_SRC_IKC
+                                    || cit->src_state == WR_IKC_SRC_BOOK_IKB);
+    }
+    if (out_has_meta != NULL) {
+        *out_has_meta = true;
+    }
+    return true;
+}
+
+static void wra_batch_list_free(const ibr_host_t *host, wra_batch_list_t *list) {
+    if (list == NULL || host == NULL) {
+        return;
+    }
+    wra_large_free(host, list->str_pool);
+    wra_large_free(host, list->items);
+    wra_fast_free(host, list);
+}
+
+static void wra_batch_entry_to_chapter(const wra_batch_list_t *list, uint32_t idx,
+                                       wr_chapter_t *out) {
+    memset(out, 0, sizeof(*out));
+    if (list == NULL || idx >= list->count) {
+        return;
+    }
+    const wra_batch_entry_t *e = &list->items[idx];
+    out->chapter_uid = e->chapter_uid;
+    out->chapter_idx = e->chapter_idx;
+    out->level       = e->level;
+    out->word_count  = e->word_count;
+    out->paid        = e->paid;
+    if (e->title_off != WRA_CAT_STR_EMPTY && list->str_pool != NULL
+        && (size_t)e->title_off < list->str_len) {
+        wra_copy_str(out->title, sizeof(out->title), list->str_pool + e->title_off);
+    }
+    if (e->tar_off != WRA_CAT_STR_EMPTY && list->str_pool != NULL
+        && (size_t)e->tar_off < list->str_len) {
+        wra_copy_str(out->tar, sizeof(out->tar), list->str_pool + e->tar_off);
+    }
+}
+
 static bool append_cat_chapter_cb(const wr_chapter_t *ch, void *raw) {
     wra_ctx_t *ctx = (wra_ctx_t *)raw;
     if (ctx == NULL || ch == NULL) {
         return true;
     }
+    if (ctx->cat_count >= (uint32_t)WR_SYNC_MAX_CHAPTERS) {
+        ctx->cat_oom = true;
+        return false;
+    }
     if (ctx->cat_count >= ctx->cat_cap) {
         uint32_t ncap = (ctx->cat_cap == 0u) ? 16u : (ctx->cat_cap * 2u);
+        if (ncap > (uint32_t)WR_SYNC_MAX_CHAPTERS) {
+            ncap = (uint32_t)WR_SYNC_MAX_CHAPTERS;
+        }
         wra_cat_item_t *ni = (wra_cat_item_t *)wra_large_alloc(&ctx->host,
                                                                (size_t)ncap * sizeof(*ni));
         if (ni == NULL) {
+            ctx->cat_oom = true;
             return false;
         }
         if (ctx->cat_count > 0u) {
@@ -2350,9 +2554,24 @@ static bool append_cat_chapter_cb(const wr_chapter_t *ch, void *raw) {
         ctx->cat_items = ni;
         ctx->cat_cap   = ncap;
     }
+    uint32_t title_off = WRA_CAT_STR_EMPTY;
+    uint32_t tar_off   = WRA_CAT_STR_EMPTY;
+    if (!wra_pool_append_str(&ctx->host, &ctx->cat_str_pool, &ctx->cat_str_len, &ctx->cat_str_cap,
+                             ch->title, sizeof(ch->title), &title_off)
+        || !wra_pool_append_str(&ctx->host, &ctx->cat_str_pool, &ctx->cat_str_len, &ctx->cat_str_cap,
+                                ch->tar, sizeof(ch->tar), &tar_off)) {
+        ctx->cat_oom = true;
+        return false;
+    }
     wra_cat_item_t *dst = &ctx->cat_items[ctx->cat_count++];
     memset(dst, 0, sizeof(*dst));
-    dst->ch = *ch;
+    dst->chapter_uid = ch->chapter_uid;
+    dst->chapter_idx = ch->chapter_idx;
+    dst->level       = ch->level;
+    dst->word_count  = ch->word_count;
+    dst->paid        = ch->paid;
+    dst->title_off   = title_off;
+    dst->tar_off     = tar_off;
     return true;
 }
 
@@ -2364,7 +2583,7 @@ static void refresh_catalog_badges(wra_ctx_t *ctx) {
 
     int32_t min_lv = 255;
     for (uint32_t i = 0u; i < ctx->cat_count; i++) {
-        int32_t lv = (ctx->cat_items[i].ch.level < 0) ? 0 : ctx->cat_items[i].ch.level;
+        int32_t lv = (ctx->cat_items[i].level < 0) ? 0 : ctx->cat_items[i].level;
         if (lv < min_lv) {
             min_lv = lv;
         }
@@ -2385,11 +2604,11 @@ static void refresh_catalog_badges(wra_ctx_t *ctx) {
 
     bool invalid_uid = false;
     for (uint32_t i = 0u; i < ctx->cat_count; i++) {
-        if (ctx->cat_items[i].ch.chapter_uid < 0) {
+        if (ctx->cat_items[i].chapter_uid < 0) {
             invalid_uid = true;
             uids[i] = 0;
         } else {
-            uids[i] = ctx->cat_items[i].ch.chapter_uid;
+            uids[i] = ctx->cat_items[i].chapter_uid;
         }
     }
 
@@ -2424,7 +2643,7 @@ static void refresh_catalog_badges(wra_ctx_t *ctx) {
 
     for (uint32_t i = 0u; i < ctx->cat_count; i++) {
         wra_cat_item_t *it = &ctx->cat_items[i];
-        int32_t lv = (it->ch.level < min_lv) ? 0 : (it->ch.level - min_lv);
+        int32_t lv = (it->level < min_lv) ? 0 : (it->level - min_lv);
         if (lv > 6) lv = 6;
         it->indent = (uint8_t)lv;
         snprintf(it->meta_buf, sizeof(it->meta_buf), "#%lu", (unsigned long)(i + 1u));
@@ -2461,7 +2680,7 @@ static void refresh_catalog_badges(wra_ctx_t *ctx) {
             } else if (st->source != WR_IKC_MISSING) {
                 it->badge_str = "待展开";
             } else {
-                it->badge_str = it->ch.paid ? "需购买" : "未缓存";
+                it->badge_str = it->paid ? "需购买" : "未缓存";
             }
         }
     }
@@ -2546,6 +2765,7 @@ static ikb_err_t load_catalog_for_shelf_book(wra_ctx_t *ctx, uint32_t shelf_idx)
     ctx->cat_shelf_idx   = shelf_idx;
     ctx->cat_book        = *target;
     ctx->cat_book.format = target_fmt;
+    wra_cat_reserve(ctx, ctx->cat_book.chapter_size);
 
     wr_err_t rc = WR_ERR_STORAGE;
     wra_mutex_lock(&ctx->client_lock);
@@ -2563,9 +2783,15 @@ static ikb_err_t load_catalog_for_shelf_book(wra_ctx_t *ctx, uint32_t shelf_idx)
     }
     wra_mutex_unlock(&ctx->client_lock);
 
+    if (ctx->cat_oom || rc == WR_ERR_NOMEM) {
+        free_catalog_items(ctx);
+        return IKB_ERR_NOMEM;
+    }
+
     if ((rc != WR_OK || ctx->cat_count == 0u) && wra_is_online(ctx)
         && ctx->http_backend != NULL) {
         free_catalog_items(ctx);
+        wra_cat_reserve(ctx, ctx->cat_book.chapter_size);
         wra_worker_hal_t *wh = (wra_worker_hal_t *)wra_fast_alloc(&ctx->host, sizeof(*wh));
         wr_session_t *sess = (wr_session_t *)wra_fast_alloc(&ctx->host, sizeof(*sess));
         char *dev_id = (char *)wra_fast_alloc(&ctx->host, WR_MAX_DEVICE_ID_LEN);
@@ -2587,32 +2813,35 @@ static ikb_err_t load_catalog_for_shelf_book(wra_ctx_t *ctx, uint32_t shelf_idx)
         wra_fast_free(&ctx->host, sess);
         wra_fast_free(&ctx->host, wh);
 
-        if (rc == WR_OK && ctx->cat_count > 0u) {
-            size_t bsz = (size_t)ctx->cat_count * sizeof(wr_chapter_t);
-            wr_chapter_t *flat = (wr_chapter_t *)wra_large_alloc(&ctx->host, bsz);
-            if (flat != NULL) {
-                for (uint32_t i = 0u; i < ctx->cat_count; i++) {
-                    flat[i] = ctx->cat_items[i].ch;
+        if (ctx->cat_oom || rc == WR_ERR_NOMEM) {
+            free_catalog_items(ctx);
+            return IKB_ERR_NOMEM;
+        }
+        if (rc != WR_OK) {
+            free_catalog_items(ctx);
+            return IKB_ERR_NOT_FOUND;
+        }
+
+        if (ctx->cat_count > 0u) {
+            wra_mutex_lock(&ctx->client_lock);
+            void *st2 = NULL;
+            if (wra_storage_begin(ctx, &st2)) {
+                if (wr_store_save_catalog_stream(ctx->client, &ctx->cat_book,
+                                                 ctx->cat_count,
+                                                 wra_cat_stream_iter_cb, ctx) == WR_OK
+                    && stat_book_toc_locked(ctx, &ctx->cat_book, &toc_sz, &toc_mt)) {
+                    ctx->cat_toc_stat_valid = true;
+                    ctx->cat_toc_size       = toc_sz;
+                    ctx->cat_toc_mtime      = toc_mt;
                 }
-                wra_mutex_lock(&ctx->client_lock);
-                void *st2 = NULL;
-                if (wra_storage_begin(ctx, &st2)) {
-                    if (wr_store_save_catalog(ctx->client, &ctx->cat_book,
-                                              flat, ctx->cat_count) == WR_OK
-                        && stat_book_toc_locked(ctx, &ctx->cat_book, &toc_sz, &toc_mt)) {
-                        ctx->cat_toc_stat_valid = true;
-                        ctx->cat_toc_size       = toc_sz;
-                        ctx->cat_toc_mtime      = toc_mt;
-                    }
-                    wra_storage_end(ctx, st2);
-                }
-                wra_mutex_unlock(&ctx->client_lock);
-                wra_large_free(&ctx->host, flat);
+                wra_storage_end(ctx, st2);
             }
+            wra_mutex_unlock(&ctx->client_lock);
         }
     }
 
-    if (ctx->cat_count == 0u) {
+    if (rc != WR_OK || ctx->cat_count == 0u) {
+        free_catalog_items(ctx);
         return (rc == WR_ERR_NOMEM) ? IKB_ERR_NOMEM : IKB_ERR_NOT_FOUND;
     }
 
@@ -2877,8 +3106,8 @@ static bool submit_shelf_sync_job(wra_ctx_t *ctx, uint64_t online_epoch,
 
 static bool submit_batch_cache_job(wra_ctx_t *ctx, uint64_t batch_epoch,
                                    const char *account_vid, const wr_book_t *book,
-                                   wr_chapter_t *chapters, uint32_t chapter_count) {
-    if (ctx == NULL || book == NULL || chapters == NULL || chapter_count == 0u) {
+                                   wra_batch_list_t *list) {
+    if (ctx == NULL || book == NULL || list == NULL || list->count == 0u) {
         return false;
     }
     wra_mutex_lock(&ctx->job_lock);
@@ -2909,14 +3138,13 @@ static bool submit_batch_cache_job(wra_ctx_t *ctx, uint64_t batch_epoch,
         wra_copy_str(free_sl->account_vid, sizeof(free_sl->account_vid), account_vid);
     }
     free_sl->u.batch.book          = *book;
-    free_sl->u.batch.chapters      = chapters;
-    free_sl->u.batch.chapter_count = chapter_count;
+    free_sl->u.batch.list          = list;
     free_sl->u.batch.batch_epoch   = batch_epoch;
 
     ctx->batch_inflight        = true;
     ctx->batch_progress_dirty  = false;
     ctx->batch_live_done       = 0u;
-    ctx->batch_live_total      = chapter_count;
+    ctx->batch_live_total      = list->count;
     ctx->batch_live_saved      = 0u;
     ctx->batch_live_skipped    = 0u;
     ctx->batch_live_restricted = 0u;
@@ -3111,6 +3339,7 @@ typedef struct {
     wra_shelf_batch_verify_t batch_verify;
     char                     cov_key[WR_IMAGE_KEY_LEN];
     wr_book_t                empty_book;
+    wr_chapter_t             batch_ch;
 
     /* Optional chained job to submit right after releasing current job slot */
     wra_job_kind_t    chain_kind;
@@ -3898,7 +4127,8 @@ static wr_err_t worker_run_batch_cache(wra_ctx_t *ctx, const wra_job_slot_t *job
         return WR_ERR_NOMEM;
     }
 
-    uint32_t total      = job->u.batch.chapter_count;
+    const wra_batch_list_t *list = job->u.batch.list;
+    uint32_t total      = (list != NULL) ? list->count : 0u;
     uint32_t done       = 0u;
     uint32_t saved      = 0u;
     uint32_t skipped    = 0u;
@@ -3912,7 +4142,8 @@ static wr_err_t worker_run_batch_cache(wra_ctx_t *ctx, const wra_job_slot_t *job
             last_err = WR_ERR_ABORTED;
             break;
         }
-        const wr_chapter_t *ch = &job->u.batch.chapters[i];
+        wra_batch_entry_to_chapter(list, i, &ws->batch_ch);
+        const wr_chapter_t *ch = &ws->batch_ch;
         int32_t uid            = ch->chapter_uid;
         wra_batch_publish_progress(ctx, job->u.batch.batch_epoch,
                                    done, total, saved, skipped, restricted, failed,
@@ -4048,7 +4279,7 @@ static void wra_io_worker_fn(void *raw) {
 
     wra_mutex_lock(&ctx->job_lock);
     wra_job_kind_t kind        = job->kind;
-    wr_chapter_t *batch_ch_buf = (kind == WRA_JOB_BATCH_CACHE) ? job->u.batch.chapters : NULL;
+    wra_batch_list_t *batch_list = (kind == WRA_JOB_BATCH_CACHE) ? job->u.batch.list : NULL;
     uint64_t batch_epoch       = (kind == WRA_JOB_BATCH_CACHE) ? job->u.batch.batch_epoch : 0ull;
     bool is_online_job         = (kind == WRA_JOB_QR_START
                                   || kind == WRA_JOB_QR_POLL
@@ -4165,8 +4396,8 @@ static void wra_io_worker_fn(void *raw) {
     if (unused_png != NULL) {
         wra_large_free(&ctx->host, unused_png);
     }
-    if (batch_ch_buf != NULL) {
-        wra_large_free(&ctx->host, batch_ch_buf);
+    if (batch_list != NULL) {
+        wra_batch_list_free(&ctx->host, batch_list);
     }
 
     if (ws != NULL && chain_kind == WRA_JOB_QR_POLL) {
@@ -4724,47 +4955,24 @@ static ikb_err_t open_shelf_book_ex(wra_ctx_t *ctx, uint32_t shelf_idx,
     doc->cached_view_uid     = UINT32_MAX;
     doc->pending_utf16_units = -1;
 
-    size_t cat_bytes  = (size_t)ctx->cat_count * sizeof(wr_chapter_t);
-    size_t meta_bytes = (size_t)ctx->cat_count * sizeof(rd_chapter_meta_t);
-    wr_chapter_t *snap = (wr_chapter_t *)wra_large_alloc(&ctx->host, cat_bytes);
-    rd_chapter_meta_t *init_metas = (rd_chapter_meta_t *)wra_large_alloc(&ctx->host, meta_bytes);
-    if (snap == NULL || init_metas == NULL) {
-        wra_large_free(&ctx->host, snap);
-        wra_large_free(&ctx->host, init_metas);
-        wra_fast_free(&ctx->host, doc);
-        return IKB_ERR_NOMEM;
-    }
-    for (uint32_t i = 0u; i < ctx->cat_count; i++) {
-        const wra_cat_item_t *cit = &ctx->cat_items[i];
-        snap[i] = cit->ch;
-        memset(&init_metas[i], 0, sizeof(init_metas[i]));
-        init_metas[i].chapter_uid   = (uint32_t)cit->ch.chapter_uid;
-        init_metas[i].text_raw_size = cit->text_raw_size;
-        init_metas[i].flags         = cit->ikc_flags;
-        init_metas[i].missing       = !(cit->src_state == WR_IKC_SRC_IKC
-                                        || cit->src_state == WR_IKC_SRC_BOOK_IKB);
-    }
-
     wra_mutex_lock(&ctx->client_lock);
     wr_client_get_session(ctx->client, &ctx->ui_sess);
     wra_mutex_unlock(&ctx->client_lock);
 
     rd_source_weread_cfg_t scfg;
     memset(&scfg, 0, sizeof(scfg));
-    scfg.pal           = ctx->host.pal;
-    scfg.client        = ctx->client;
-    scfg.account_vid   = ctx->ui_sess.vid;
-    scfg.book          = &ctx->cat_book;
-    scfg.chapters      = snap;
-    scfg.initial_metas = init_metas;
-    scfg.chapter_count = ctx->cat_count;
-    scfg.lock_client   = wra_lock_client_cb;
-    scfg.unlock_client = wra_unlock_client_cb;
-    scfg.lock_ctx      = ctx;
+    scfg.pal              = ctx->host.pal;
+    scfg.client           = ctx->client;
+    scfg.account_vid      = ctx->ui_sess.vid;
+    scfg.book             = &ctx->cat_book;
+    scfg.chapter_iter     = wra_open_cat_iter_cb;
+    scfg.chapter_iter_ctx = ctx;
+    scfg.chapter_count    = ctx->cat_count;
+    scfg.lock_client      = wra_lock_client_cb;
+    scfg.unlock_client    = wra_unlock_client_cb;
+    scfg.lock_ctx         = ctx;
 
     err = rd_source_weread_create(&doc->src, &scfg, &doc->rd_src);
-    wra_large_free(&ctx->host, init_metas);
-    wra_large_free(&ctx->host, snap);
     if (err != IKB_OK) {
         wra_fast_free(&ctx->host, doc);
         return err;
@@ -4775,13 +4983,13 @@ static ikb_err_t open_shelf_book_ex(wra_ctx_t *ctx, uint32_t shelf_idx,
     for (uint32_t i = 0u; i < ctx->cat_count; i++) {
         if (ctx->cat_items[i].corrupt && ctx->cat_items[i].init_err != IKB_OK) {
             rd_source_weread_set_chapter_error(doc->src,
-                                               (uint32_t)ctx->cat_items[i].ch.chapter_uid,
+                                               (uint32_t)ctx->cat_items[i].chapter_uid,
                                                ctx->cat_items[i].init_err);
         }
     }
 
     rd_position_t init_pos;
-    init_pos.chapter_uid  = (uint32_t)ctx->cat_items[0].ch.chapter_uid;
+    init_pos.chapter_uid  = (uint32_t)ctx->cat_items[0].chapter_uid;
     init_pos.text_offset  = 0u;
     bool     pend_active  = opts->pending_restore;
     uint32_t pend_u16_uid = opts->pending_uid;
@@ -5294,7 +5502,8 @@ static bool wra_get_catalog_item(void *raw_ctx, uint32_t item_idx, ibr_list_item
     }
     memset(out_item, 0, sizeof(*out_item));
     const wra_cat_item_t *it = &ctx->cat_items[item_idx];
-    out_item->title        = (it->ch.title[0] != '\0') ? it->ch.title : it->meta_buf;
+    const char *title = wra_cat_str(ctx, it->title_off);
+    out_item->title        = (title[0] != '\0') ? title : it->meta_buf;
     out_item->meta_right   = it->meta_buf;
     out_item->badge        = it->badge_str;
     out_item->indent_level = it->indent;
@@ -5724,9 +5933,13 @@ static ikb_err_t wra_on_select_item(void *raw_ctx, uint32_t item_idx) {
         ikb_err_t err = load_catalog_for_shelf_book(ctx, item_idx);
         if (err == IKB_OK) {
             ctx->screen = WRA_SCREEN_CATALOG;
-            if (ctx->host.request_redraw != NULL) {
-                ctx->host.request_redraw(ctx->host.host_ctx);
-            }
+        } else {
+            snprintf(ctx->status_buf, sizeof(ctx->status_buf), "%s",
+                     (err == IKB_ERR_NOMEM) ? "内存不足，无法加载本书目录"
+                                            : "无法获取本书目录，请检查网络后重试");
+        }
+        if (ctx->host.request_redraw != NULL) {
+            ctx->host.request_redraw(ctx->host.host_ctx);
         }
         return err;
     }
@@ -5736,10 +5949,15 @@ static ikb_err_t wra_on_select_item(void *raw_ctx, uint32_t item_idx) {
             return IKB_ERR_NOT_FOUND;
         }
         rd_position_t pos;
-        pos.chapter_uid = (uint32_t)ctx->cat_items[item_idx].ch.chapter_uid;
+        pos.chapter_uid = (uint32_t)ctx->cat_items[item_idx].chapter_uid;
         pos.text_offset = 0u;
         ikb_err_t err = open_shelf_book(ctx, ctx->cat_shelf_idx, true, pos);
-        if (err == IKB_OK && ctx->host.request_redraw != NULL) {
+        if (err != IKB_OK) {
+            snprintf(ctx->status_buf, sizeof(ctx->status_buf), "%s",
+                     (err == IKB_ERR_NOMEM) ? "内存不足，无法打开本章"
+                                            : "打开书籍失败，请重试");
+        }
+        if (ctx->host.request_redraw != NULL) {
             ctx->host.request_redraw(ctx->host.host_ctx);
         }
         return err;
@@ -5802,7 +6020,12 @@ static ikb_err_t wra_on_select_item(void *raw_ctx, uint32_t item_idx) {
 
     rd_position_t dummy = { 0u, 0u };
     ikb_err_t err = open_shelf_book(ctx, item_idx, false, dummy);
-    if (err == IKB_OK && ctx->host.request_redraw != NULL) {
+    if (err != IKB_OK) {
+        snprintf(ctx->status_buf, sizeof(ctx->status_buf), "%s",
+                 (err == IKB_ERR_NOMEM) ? "内存不足，无法打开本书"
+                                        : "无法获取本书目录，请检查网络后重试");
+    }
+    if (ctx->host.request_redraw != NULL) {
         ctx->host.request_redraw(ctx->host.host_ctx);
     }
     return err;
@@ -6043,7 +6266,7 @@ static ikb_err_t handle_start_batch_cache(wra_ctx_t *ctx, bool limit_20) {
                                ? (uint32_t)ctx->shelf[sidx].local_pos.uid : 0u);
         if (anchor_uid > 0u) {
             for (uint32_t i = 0u; i < ctx->cat_count; i++) {
-                if ((uint32_t)ctx->cat_items[i].ch.chapter_uid == anchor_uid) {
+                if ((uint32_t)ctx->cat_items[i].chapter_uid == anchor_uid) {
                     start_idx = i;
                     break;
                 }
@@ -6091,18 +6314,47 @@ static ikb_err_t handle_start_batch_cache(wra_ctx_t *ctx, bool limit_20) {
         return IKB_OK;
     }
 
-    wr_chapter_t *todo_buf = (wr_chapter_t *)wra_large_alloc(&ctx->host,
-                                                             (size_t)todo_cnt * sizeof(wr_chapter_t));
-    if (todo_buf == NULL) {
+    wra_batch_list_t *todo_list = (wra_batch_list_t *)wra_fast_alloc(&ctx->host, sizeof(*todo_list));
+    if (todo_list == NULL) {
+        snprintf(ctx->status_buf, sizeof(ctx->status_buf), "%s", "内存不足，无法启动全书缓存");
+        return IKB_ERR_NOMEM;
+    }
+    memset(todo_list, 0, sizeof(*todo_list));
+    todo_list->items = (wra_batch_entry_t *)wra_large_alloc(
+        &ctx->host, (size_t)todo_cnt * sizeof(wra_batch_entry_t));
+    if (todo_list->items == NULL) {
+        wra_batch_list_free(&ctx->host, todo_list);
         snprintf(ctx->status_buf, sizeof(ctx->status_buf), "%s", "内存不足，无法启动全书缓存");
         return IKB_ERR_NOMEM;
     }
     uint32_t wi = 0u;
     for (uint32_t i = start_idx; i < ctx->cat_count && wi < todo_cnt; i++) {
         if (!wra_src_is_ready(ctx->cat_items[i].src_state) || ctx->cat_items[i].corrupt) {
-            todo_buf[wi++] = ctx->cat_items[i].ch;
+            const wra_cat_item_t *cit = &ctx->cat_items[i];
+            wra_batch_entry_t *be     = &todo_list->items[wi];
+            be->chapter_uid = cit->chapter_uid;
+            be->chapter_idx = cit->chapter_idx;
+            be->level       = cit->level;
+            be->word_count  = cit->word_count;
+            be->paid        = cit->paid;
+            be->title_off   = WRA_CAT_STR_EMPTY;
+            be->tar_off     = WRA_CAT_STR_EMPTY;
+            if (!wra_pool_append_str(&ctx->host, &todo_list->str_pool,
+                                     &todo_list->str_len, &todo_list->str_cap,
+                                     wra_cat_str(ctx, cit->title_off), WR_MAX_TITLE_LEN,
+                                     &be->title_off)
+                || !wra_pool_append_str(&ctx->host, &todo_list->str_pool,
+                                        &todo_list->str_len, &todo_list->str_cap,
+                                        wra_cat_str(ctx, cit->tar_off), 512u,
+                                        &be->tar_off)) {
+                wra_batch_list_free(&ctx->host, todo_list);
+                snprintf(ctx->status_buf, sizeof(ctx->status_buf), "%s", "内存不足，无法启动全书缓存");
+                return IKB_ERR_NOMEM;
+            }
+            wi++;
         }
     }
+    todo_list->count = wi;
 
     wra_mutex_lock(&ctx->client_lock);
     wr_client_get_session(ctx->client, &ctx->ui_sess);
@@ -6112,16 +6364,21 @@ static ikb_err_t handle_start_batch_cache(wra_ctx_t *ctx, bool limit_20) {
     uint64_t new_epoch = ++ctx->batch_epoch;
     wra_mutex_unlock(&ctx->job_lock);
 
+    const char *first_title = (todo_list->count > 0u
+                               && todo_list->items[0].title_off != WRA_CAT_STR_EMPTY
+                               && todo_list->str_pool != NULL)
+                            ? (todo_list->str_pool + todo_list->items[0].title_off)
+                            : NULL;
     ctx->batch_running           = true;
     ctx->batch_progress_permille = 0;
     snprintf(ctx->batch_title, sizeof(ctx->batch_title), "%s",
              limit_20 ? "缓存后续 20 章" : "全书离线缓存");
-    format_batch_running_body(ctx, (todo_cnt > 0u) ? todo_buf[0].title : NULL);
+    format_batch_running_body(ctx, first_title);
     ctx->screen = WRA_SCREEN_BATCH_CACHE;
 
     if (!submit_batch_cache_job(ctx, new_epoch, ctx->ui_sess.vid,
-                                &ctx->batch_book, todo_buf, todo_cnt)) {
-        wra_large_free(&ctx->host, todo_buf);
+                                &ctx->batch_book, todo_list)) {
+        wra_batch_list_free(&ctx->host, todo_list);
         ctx->batch_running = false;
         snprintf(ctx->batch_title, sizeof(ctx->batch_title), "%s", "全书缓存启动失败");
         snprintf(ctx->batch_body, sizeof(ctx->batch_body),
