@@ -79,6 +79,9 @@ typedef struct {
     uint32_t last_catalog_ikb_index_scans;
     uint32_t last_catalog_ikb_header_reads;
     uint32_t last_catalog_ikb_index_reads;
+    uint32_t chapter_fail_count;
+    uint32_t last_chapter_fail_uid;
+    int32_t  last_chapter_fail_wr_err;
 } wra_provider_stats_t;
 
 const ibr_provider_t *weread_provider_get(void);

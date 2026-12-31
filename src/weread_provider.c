@@ -3806,17 +3806,22 @@ static wr_err_t worker_run_materialize(wra_ctx_t *ctx, const wra_job_slot_t *job
         ws->comp.u.reader.version     = job->u.reader.book.version;
         ws->comp.u.reader.chapter_uid = uid;
         *out_emit = true;
-    } else if (rc == WR_ERR_ARCHIVE || rc == WR_ERR_STORAGE
-               || rc == WR_ERR_CRYPTO || rc == WR_ERR_JSON) {
-        ws->comp.kind                 = WRA_COMP_CHAPTER_FAILED;
-        ws->comp.suspend_epoch        = job->suspend_epoch;
-        ws->comp.status               = rc;
-        wra_copy_str(ws->comp.account_vid, sizeof(ws->comp.account_vid), job->account_vid);
-        wra_copy_str(ws->comp.u.reader.book_id, sizeof(ws->comp.u.reader.book_id),
-                     job->u.reader.book.book_id);
-        ws->comp.u.reader.version     = job->u.reader.book.version;
-        ws->comp.u.reader.chapter_uid = uid;
-        *out_emit = true;
+    } else {
+        if (rc == WR_OK) {
+            rc = WR_ERR_STORAGE;
+        }
+        if (rc == WR_ERR_ARCHIVE || rc == WR_ERR_STORAGE
+            || rc == WR_ERR_CRYPTO || rc == WR_ERR_JSON) {
+            ws->comp.kind                 = WRA_COMP_CHAPTER_FAILED;
+            ws->comp.suspend_epoch        = job->suspend_epoch;
+            ws->comp.status               = rc;
+            wra_copy_str(ws->comp.account_vid, sizeof(ws->comp.account_vid), job->account_vid);
+            wra_copy_str(ws->comp.u.reader.book_id, sizeof(ws->comp.u.reader.book_id),
+                         job->u.reader.book.book_id);
+            ws->comp.u.reader.version     = job->u.reader.book.version;
+            ws->comp.u.reader.chapter_uid = uid;
+            *out_emit = true;
+        }
     }
     return rc;
 }
@@ -4347,6 +4352,11 @@ static void wra_io_worker_fn(void *raw) {
         ctx->stats.jobs_completed++;
     } else if (!abort_early && rc != WR_ERR_ABORTED) {
         ctx->stats.jobs_failed++;
+        if (kind == WRA_JOB_MATERIALIZE || kind == WRA_JOB_PREFETCH) {
+            ctx->stats.chapter_fail_count++;
+            ctx->stats.last_chapter_fail_uid    = job->u.reader.chapter_uid;
+            ctx->stats.last_chapter_fail_wr_err = (int32_t)rc;
+        }
     }
 
     bool epoch_valid = !ctx->shutting_down && !ctx->suspended
