@@ -343,7 +343,7 @@ typedef struct wra_ctx_s {
     uint64_t                  worker_prng_seq;
 
     wra_screen_t              screen;
-    char                      shelf_heading[128];
+    char                      shelf_heading[160];
     char                      status_buf[160];
     char                      modal_body[192];
     rd_bitmap_t               qr_bmp;
