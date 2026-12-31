@@ -90,6 +90,11 @@ void weread_provider_set_http_backend(const wra_http_backend_t *backend);
 /* Optional platform storage transaction hooks registration (NULL clears hooks). */
 void weread_provider_set_platform_hooks(const wra_platform_hooks_t *hooks);
 
+/* Optional pre-init external client registration (consumed once by the next
+ * `weread_provider_get()->init()` call, avoiding a redundant throwaway client
+ * and duplicate shelf disk scan on startup; NULL clears). */
+void weread_provider_set_initial_client(wr_client_t *client, bool take_ownership);
+
 /* Bind an external `wr_client_t` (owned or borrowed) to an active provider
  * context created via `weread_provider_get()->init(&ctx, host)`. */
 ikb_err_t weread_provider_attach_client(void *provider_ctx, wr_client_t *client,

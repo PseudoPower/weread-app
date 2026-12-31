@@ -112,6 +112,8 @@ static void wra_mutex_unlock(wra_mutex_t *m) {
  * ------------------------------------------------------------------------- */
 static const wra_http_backend_t *g_http_backend = NULL;
 static wra_platform_hooks_t      g_platform_hooks = { NULL, NULL, NULL };
+static wr_client_t              *g_initial_client = NULL;
+static bool                      g_initial_client_owned = false;
 
 WRA_API_EXPORT void weread_provider_set_http_backend(const wra_http_backend_t *backend) {
     g_http_backend = backend;
@@ -123,6 +125,12 @@ WRA_API_EXPORT void weread_provider_set_platform_hooks(const wra_platform_hooks_
     } else {
         memset(&g_platform_hooks, 0, sizeof(g_platform_hooks));
     }
+}
+
+WRA_API_EXPORT void weread_provider_set_initial_client(wr_client_t *client,
+                                                       bool take_ownership) {
+    g_initial_client       = client;
+    g_initial_client_owned = (client != NULL) ? take_ownership : false;
 }
 
 /* -------------------------------------------------------------------------
@@ -395,6 +403,9 @@ typedef struct wra_ctx_s {
     wra_cat_item_t           *cat_items;
     uint32_t                  cat_count;
     uint32_t                  cat_cap;
+    bool                      cat_toc_stat_valid;
+    int64_t                   cat_toc_size;
+    int64_t                   cat_toc_mtime;
     bool                      cat_from_reader;
     rd_position_t             cat_return_pos;
     char                      cat_heading[224];
@@ -1546,9 +1557,12 @@ static void free_catalog_items(wra_ctx_t *ctx) {
         return;
     }
     wra_large_free(&ctx->host, ctx->cat_items);
-    ctx->cat_items = NULL;
-    ctx->cat_count = 0u;
-    ctx->cat_cap   = 0u;
+    ctx->cat_items          = NULL;
+    ctx->cat_count          = 0u;
+    ctx->cat_cap            = 0u;
+    ctx->cat_toc_stat_valid = false;
+    ctx->cat_toc_size       = 0;
+    ctx->cat_toc_mtime      = 0;
 }
 
 /* Caller holds ctx->client_lock and active storage transaction. */
@@ -1591,7 +1605,293 @@ static void flatten_single_line_inplace(char *s) {
     *w = '\0';
 }
 
-static void refresh_shelf_item_presentation(wra_ctx_t *ctx, wra_shelf_item_t *it) {
+#define WRA_DISK_BOOK_NAME_CAP 72u
+#define WRA_DISK_PROG_NAME_CAP 96u
+
+typedef struct {
+    char name[WRA_DISK_BOOK_NAME_CAP];
+} wra_disk_book_name_t;
+
+typedef struct {
+    char name[WRA_DISK_PROG_NAME_CAP];
+} wra_disk_prog_name_t;
+
+typedef struct {
+    bool                  books_known;
+    wra_disk_book_name_t *books;
+    uint32_t              books_count;
+    uint32_t              books_cap;
+
+    bool                  progress_known;
+    wra_disk_prog_name_t *progs;
+    uint32_t              progs_count;
+    uint32_t              progs_cap;
+} wra_disk_index_t;
+
+static void wra_disk_index_free(const ibr_host_t *host, wra_disk_index_t *idx) {
+    if (idx == NULL) {
+        return;
+    }
+    wra_large_free(host, idx->books);
+    wra_large_free(host, idx->progs);
+    memset(idx, 0, sizeof(*idx));
+}
+
+static void heapsort_book_names(wra_disk_book_name_t *a, uint32_t n) {
+    if (n < 2u) return;
+    wra_disk_book_name_t tmp;
+    for (uint32_t start = n / 2u; start > 0u; ) {
+        start--;
+        uint32_t root = start;
+        while (root * 2u + 1u < n) {
+            uint32_t child = root * 2u + 1u;
+            if (child + 1u < n && strcmp(a[child].name, a[child + 1u].name) < 0) {
+                child++;
+            }
+            if (strcmp(a[root].name, a[child].name) < 0) {
+                tmp      = a[root];
+                a[root]  = a[child];
+                a[child] = tmp;
+                root     = child;
+            } else {
+                break;
+            }
+        }
+    }
+    for (uint32_t end = n - 1u; end > 0u; --end) {
+        tmp    = a[end];
+        a[end] = a[0];
+        a[0]   = tmp;
+        uint32_t root = 0u;
+        while (root * 2u + 1u < end) {
+            uint32_t child = root * 2u + 1u;
+            if (child + 1u < end && strcmp(a[child].name, a[child + 1u].name) < 0) {
+                child++;
+            }
+            if (strcmp(a[root].name, a[child].name) < 0) {
+                tmp      = a[root];
+                a[root]  = a[child];
+                a[child] = tmp;
+                root     = child;
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+static void heapsort_prog_names(wra_disk_prog_name_t *a, uint32_t n) {
+    if (n < 2u) return;
+    wra_disk_prog_name_t tmp;
+    for (uint32_t start = n / 2u; start > 0u; ) {
+        start--;
+        uint32_t root = start;
+        while (root * 2u + 1u < n) {
+            uint32_t child = root * 2u + 1u;
+            if (child + 1u < n && strcmp(a[child].name, a[child + 1u].name) < 0) {
+                child++;
+            }
+            if (strcmp(a[root].name, a[child].name) < 0) {
+                tmp      = a[root];
+                a[root]  = a[child];
+                a[child] = tmp;
+                root     = child;
+            } else {
+                break;
+            }
+        }
+    }
+    for (uint32_t end = n - 1u; end > 0u; --end) {
+        tmp    = a[end];
+        a[end] = a[0];
+        a[0]   = tmp;
+        uint32_t root = 0u;
+        while (root * 2u + 1u < end) {
+            uint32_t child = root * 2u + 1u;
+            if (child + 1u < end && strcmp(a[child].name, a[child + 1u].name) < 0) {
+                child++;
+            }
+            if (strcmp(a[root].name, a[child].name) < 0) {
+                tmp      = a[root];
+                a[root]  = a[child];
+                a[child] = tmp;
+                root     = child;
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+static bool wra_disk_has_book(const wra_disk_index_t *idx, const char *dir_name) {
+    uint32_t lo = 0u;
+    uint32_t hi = idx->books_count;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2u;
+        int cmp = strcmp(idx->books[mid].name, dir_name);
+        if (cmp < 0) {
+            lo = mid + 1u;
+        } else if (cmp > 0) {
+            hi = mid;
+        } else {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool wra_disk_has_prog_file(const wra_disk_index_t *idx, const char *fname) {
+    uint32_t lo = 0u;
+    uint32_t hi = idx->progs_count;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2u;
+        int cmp = strcmp(idx->progs[mid].name, fname);
+        if (cmp < 0) {
+            lo = mid + 1u;
+        } else if (cmp > 0) {
+            hi = mid;
+        } else {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool wra_disk_has_progress(const wra_disk_index_t *idx,
+                                  const char *dir_name, int32_t version) {
+    char key[WRA_DISK_PROG_NAME_CAP];
+    int n = snprintf(key, sizeof(key), "%s-v%ld.wrp", dir_name, (long)version);
+    if (n <= 0 || (size_t)n >= sizeof(key)) {
+        return true;
+    }
+    if (wra_disk_has_prog_file(idx, key)) {
+        return true;
+    }
+    int nb = snprintf(key, sizeof(key), "%s-v%ld.wrp.bak", dir_name, (long)version);
+    if (nb <= 0 || (size_t)nb >= sizeof(key)) {
+        return true;
+    }
+    return wra_disk_has_prog_file(idx, key);
+}
+
+static bool str_ends_with(const char *s, size_t slen, const char *sfx, size_t sfx_len) {
+    return slen >= sfx_len && memcmp(s + slen - sfx_len, sfx, sfx_len) == 0;
+}
+
+/* Scan <account>/books and <account>/progress once so reload_shelf_from_disk()
+ * skips hundreds of ENOENT FATFS syscalls for uncached shelf entries. */
+static void build_shelf_disk_index(wra_ctx_t *ctx, wra_disk_index_t *idx) {
+    memset(idx, 0, sizeof(*idx));
+    if (ctx == NULL || ctx->client == NULL) {
+        return;
+    }
+    char *dir_path = (char *)wra_fast_alloc(&ctx->host, WRA_PATH_CAP);
+    if (dir_path == NULL) {
+        return;
+    }
+    if (wr_store_account_dir(ctx->client, dir_path, WRA_PATH_CAP) != WR_OK) {
+        wra_fast_free(&ctx->host, dir_path);
+        return;
+    }
+    size_t base_len = strlen(dir_path);
+
+    /* 1. Index <account>/books/ */
+    if (base_len + 7u < WRA_PATH_CAP) {
+        memcpy(dir_path + base_len, "/books", 7u);
+        DIR *d = opendir(dir_path);
+        if (d == NULL) {
+            if (errno == ENOENT) {
+                idx->books_known = true;
+            }
+        } else {
+            bool ok = true;
+            struct dirent *de;
+            while ((de = readdir(d)) != NULL) {
+                if (de->d_name[0] == '.') continue;
+                size_t nlen = strlen(de->d_name);
+                if (nlen == 0u || nlen >= WRA_DISK_BOOK_NAME_CAP) {
+                    ok = false;
+                    break;
+                }
+                if (idx->books_count >= idx->books_cap) {
+                    uint32_t ncap = (idx->books_cap == 0u) ? 16u : (idx->books_cap * 2u);
+                    wra_disk_book_name_t *nb = (wra_disk_book_name_t *)wra_large_alloc(
+                        &ctx->host, (size_t)ncap * sizeof(*nb));
+                    if (nb == NULL) {
+                        ok = false;
+                        break;
+                    }
+                    if (idx->books_count > 0u) {
+                        memcpy(nb, idx->books, (size_t)idx->books_count * sizeof(*nb));
+                    }
+                    wra_large_free(&ctx->host, idx->books);
+                    idx->books     = nb;
+                    idx->books_cap = ncap;
+                }
+                memcpy(idx->books[idx->books_count].name, de->d_name, nlen + 1u);
+                idx->books_count++;
+            }
+            closedir(d);
+            if (ok) {
+                heapsort_book_names(idx->books, idx->books_count);
+                idx->books_known = true;
+            }
+        }
+    }
+
+    /* 2. Index <account>/progress/ (.wrp and .wrp.bak entries) */
+    if (base_len + 10u < WRA_PATH_CAP) {
+        memcpy(dir_path + base_len, "/progress", 10u);
+        DIR *d = opendir(dir_path);
+        if (d == NULL) {
+            if (errno == ENOENT) {
+                idx->progress_known = true;
+            }
+        } else {
+            bool ok = true;
+            struct dirent *de;
+            while ((de = readdir(d)) != NULL) {
+                if (de->d_name[0] == '.') continue;
+                size_t nlen = strlen(de->d_name);
+                if (!str_ends_with(de->d_name, nlen, ".wrp", 4u)
+                    && !str_ends_with(de->d_name, nlen, ".wrp.bak", 8u)) {
+                    continue;
+                }
+                if (nlen >= WRA_DISK_PROG_NAME_CAP) {
+                    ok = false;
+                    break;
+                }
+                if (idx->progs_count >= idx->progs_cap) {
+                    uint32_t ncap = (idx->progs_cap == 0u) ? 16u : (idx->progs_cap * 2u);
+                    wra_disk_prog_name_t *np = (wra_disk_prog_name_t *)wra_large_alloc(
+                        &ctx->host, (size_t)ncap * sizeof(*np));
+                    if (np == NULL) {
+                        ok = false;
+                        break;
+                    }
+                    if (idx->progs_count > 0u) {
+                        memcpy(np, idx->progs, (size_t)idx->progs_count * sizeof(*np));
+                    }
+                    wra_large_free(&ctx->host, idx->progs);
+                    idx->progs     = np;
+                    idx->progs_cap = ncap;
+                }
+                memcpy(idx->progs[idx->progs_count].name, de->d_name, nlen + 1u);
+                idx->progs_count++;
+            }
+            closedir(d);
+            if (ok) {
+                heapsort_prog_names(idx->progs, idx->progs_count);
+                idx->progress_known = true;
+            }
+        }
+    }
+
+    wra_fast_free(&ctx->host, dir_path);
+}
+
+static void refresh_shelf_item_presentation_ex(wra_ctx_t *ctx, wra_shelf_item_t *it,
+                                               const wra_disk_index_t *disk_idx) {
     if (ctx == NULL || it == NULL || ctx->client == NULL) {
         return;
     }
@@ -1601,20 +1901,37 @@ static void refresh_shelf_item_presentation(wra_ctx_t *ctx, wra_shelf_item_t *it
                         : WR_FORMAT_EPUB;
     }
 
+    bool check_pos  = true;
+    bool check_book = true;
+    if (disk_idx != NULL && (disk_idx->progress_known || disk_idx->books_known)) {
+        char dir_name[WRA_DISK_BOOK_NAME_CAP];
+        if (wr_store_book_dir_name(it->book.book_id, dir_name, sizeof(dir_name))) {
+            if (disk_idx->progress_known) {
+                check_pos = wra_disk_has_progress(disk_idx, dir_name, it->book.version);
+            }
+            if (disk_idx->books_known) {
+                check_book = wra_disk_has_book(disk_idx, dir_name);
+            }
+        }
+    }
+
     memset(&it->local_pos, 0, sizeof(it->local_pos));
-    it->has_local_pos = (wr_sync_load_position(ctx->client, it->book.book_id,
+    it->has_local_pos = check_pos
+                     && (wr_sync_load_position(ctx->client, it->book.book_id,
                                                it->book.version, &it->local_pos) == WR_OK
                          && it->local_pos.uid >= 0);
 
     memset(&it->stats, 0, sizeof(it->stats));
-    (void)wr_store_scan_book(ctx->client, &it->book, &it->stats, NULL, NULL);
+    if (check_book) {
+        (void)wr_store_scan_book(ctx->client, &it->book, &it->stats, NULL, NULL);
+    }
 
     if (it->cover_key[0] == '\0') {
         if (is_hex32_cover(it->book.cover)) {
             memcpy(it->cover_key, it->book.cover, WR_IMAGE_KEY_LEN);
         } else if (it->book.cover[0] != '\0') {
             (void)wr_book_cover_key(&it->book, it->cover_key);
-        } else {
+        } else if (check_book) {
             (void)wr_store_load_book_meta(ctx->client, it->book.book_id,
                                           &ctx->ui_book, it->cover_key);
         }
@@ -1667,6 +1984,10 @@ static void refresh_shelf_item_presentation(wra_ctx_t *ctx, wra_shelf_item_t *it
         snprintf(it->meta_buf, sizeof(it->meta_buf), "在线");
         it->badge_str = NULL;
     }
+}
+
+static void refresh_shelf_item_presentation(wra_ctx_t *ctx, wra_shelf_item_t *it) {
+    refresh_shelf_item_presentation_ex(ctx, it, NULL);
 }
 
 static bool append_shelf_book_cb(const wr_book_t *book, void *raw) {
@@ -1988,9 +2309,16 @@ static void reload_shelf_from_disk(wra_ctx_t *ctx) {
         if (wr_store_load_shelf(ctx->client, append_shelf_book_cb, ctx) != WR_OK) {
             (void)wr_store_list_books(ctx->client, append_shelf_book_cb, ctx);
         }
-        for (uint32_t i = 0u; i < ctx->shelf_count; i++) {
-            refresh_shelf_item_presentation(ctx, &ctx->shelf[i]);
+        wra_disk_index_t disk_idx;
+        memset(&disk_idx, 0, sizeof(disk_idx));
+        if (ctx->shelf_count >= 4u) {
+            build_shelf_disk_index(ctx, &disk_idx);
         }
+        for (uint32_t i = 0u; i < ctx->shelf_count; i++) {
+            refresh_shelf_item_presentation_ex(ctx, &ctx->shelf[i],
+                                               (ctx->shelf_count >= 4u) ? &disk_idx : NULL);
+        }
+        wra_disk_index_free(&ctx->host, &disk_idx);
         wra_storage_end(ctx, stok);
     }
     wra_mutex_unlock(&ctx->client_lock);
@@ -2145,19 +2473,79 @@ static void refresh_catalog_badges(wra_ctx_t *ctx) {
              "就绪 %lu/%lu 章", (unsigned long)ready_cnt, (unsigned long)ctx->cat_count);
 }
 
+static bool stat_book_toc_locked(wra_ctx_t *ctx, const wr_book_t *book,
+                                 int64_t *out_size, int64_t *out_mtime) {
+    if (ctx == NULL || ctx->client == NULL || book == NULL) {
+        return false;
+    }
+    char *path = (char *)wra_fast_alloc(&ctx->host, WRA_PATH_CAP);
+    if (path == NULL) {
+        return false;
+    }
+    bool ok = false;
+    struct stat st;
+    if (wr_store_toc_path(ctx->client, book, path, WRA_PATH_CAP) == WR_OK
+        && stat(path, &st) == 0 && S_ISREG(st.st_mode)) {
+        *out_size  = (int64_t)st.st_size;
+        *out_mtime = (int64_t)st.st_mtime;
+        ok = true;
+    }
+    wra_fast_free(&ctx->host, path);
+    return ok;
+}
+
 static ikb_err_t load_catalog_for_shelf_book(wra_ctx_t *ctx, uint32_t shelf_idx) {
     if (ctx == NULL || ctx->client == NULL || shelf_idx >= ctx->shelf_count) {
         return IKB_ERR_NOT_FOUND;
     }
-    free_catalog_items(ctx);
-    ctx->cat_shelf_idx = shelf_idx;
-    ctx->cat_book      = ctx->shelf[shelf_idx].book;
-    if (ctx->cat_book.format == WR_FORMAT_UNKNOWN) {
-        ctx->cat_book.format = (ctx->cat_book.format_str[0] == 't'
-                                || ctx->cat_book.format_str[0] == 'T')
-                             ? WR_FORMAT_TXT
-                             : WR_FORMAT_EPUB;
+
+    const wr_book_t *target = &ctx->shelf[shelf_idx].book;
+    wr_book_format_t target_fmt = target->format;
+    if (target_fmt == WR_FORMAT_UNKNOWN) {
+        target_fmt = (target->format_str[0] == 't' || target->format_str[0] == 'T')
+                   ? WR_FORMAT_TXT
+                   : WR_FORMAT_EPUB;
     }
+
+    /* Fast path: reuse parsed catalog in RAM when the same book/version is
+     * already loaded and toc.jsonl on disk is unchanged (size + mtime match). */
+    bool reuse_loaded = false;
+    int64_t toc_sz = 0;
+    int64_t toc_mt = 0;
+    bool have_toc_stat = false;
+    if (ctx->cat_count > 0u
+        && ctx->cat_toc_stat_valid
+        && ctx->cat_book.version == target->version
+        && ctx->cat_book.format == target_fmt
+        && strcmp(ctx->cat_book.book_id, target->book_id) == 0) {
+        wra_mutex_lock(&ctx->client_lock);
+        void *stok0 = NULL;
+        if (wra_storage_begin(ctx, &stok0)) {
+            have_toc_stat = stat_book_toc_locked(ctx, &ctx->cat_book, &toc_sz, &toc_mt);
+            wra_storage_end(ctx, stok0);
+        }
+        wra_mutex_unlock(&ctx->client_lock);
+        if (have_toc_stat && toc_sz == ctx->cat_toc_size && toc_mt == ctx->cat_toc_mtime) {
+            reuse_loaded = true;
+        }
+    }
+
+    if (reuse_loaded) {
+        ctx->cat_shelf_idx   = shelf_idx;
+        ctx->cat_book        = *target;
+        ctx->cat_book.format = target_fmt;
+        const char *btitle = (ctx->cat_book.title[0] != '\0')
+                           ? ctx->cat_book.title
+                           : ctx->cat_book.book_id;
+        snprintf(ctx->cat_heading, sizeof(ctx->cat_heading), "目录 · %s", btitle);
+        refresh_catalog_badges(ctx);
+        return IKB_OK;
+    }
+
+    free_catalog_items(ctx);
+    ctx->cat_shelf_idx   = shelf_idx;
+    ctx->cat_book        = *target;
+    ctx->cat_book.format = target_fmt;
 
     wr_err_t rc = WR_ERR_STORAGE;
     wra_mutex_lock(&ctx->client_lock);
@@ -2165,6 +2553,12 @@ static ikb_err_t load_catalog_for_shelf_book(wra_ctx_t *ctx, uint32_t shelf_idx)
     if (wra_storage_begin(ctx, &stok)) {
         rc = wr_store_load_catalog(ctx->client, &ctx->cat_book,
                                    append_cat_chapter_cb, ctx);
+        if (rc == WR_OK && ctx->cat_count > 0u
+            && stat_book_toc_locked(ctx, &ctx->cat_book, &toc_sz, &toc_mt)) {
+            ctx->cat_toc_stat_valid = true;
+            ctx->cat_toc_size       = toc_sz;
+            ctx->cat_toc_mtime      = toc_mt;
+        }
         wra_storage_end(ctx, stok);
     }
     wra_mutex_unlock(&ctx->client_lock);
@@ -2203,8 +2597,13 @@ static ikb_err_t load_catalog_for_shelf_book(wra_ctx_t *ctx, uint32_t shelf_idx)
                 wra_mutex_lock(&ctx->client_lock);
                 void *st2 = NULL;
                 if (wra_storage_begin(ctx, &st2)) {
-                    (void)wr_store_save_catalog(ctx->client, &ctx->cat_book,
-                                                flat, ctx->cat_count);
+                    if (wr_store_save_catalog(ctx->client, &ctx->cat_book,
+                                              flat, ctx->cat_count) == WR_OK
+                        && stat_book_toc_locked(ctx, &ctx->cat_book, &toc_sz, &toc_mt)) {
+                        ctx->cat_toc_stat_valid = true;
+                        ctx->cat_toc_size       = toc_sz;
+                        ctx->cat_toc_mtime      = toc_mt;
+                    }
                     wra_storage_end(ctx, st2);
                 }
                 wra_mutex_unlock(&ctx->client_lock);
@@ -4709,6 +5108,130 @@ static void wra_notify_active_chapter_ready(wra_ctx_t *ctx, wra_doc_t *doc,
     }
 }
 
+/* Fast pre-scaled A2L8 cover thumbnail cache (<account>/covers/<key>.a2l8).
+ * Format matches eink-firmware ImageDecode A2L8: "A2L8" + u16le w + u16le h + L8[w*h].
+ * Caller holds ctx->client_lock and an active storage transaction. */
+static bool try_load_cover_a2l8_locked(wra_ctx_t *ctx, const char *cover_key,
+                                       rd_bitmap_t *out_bmp) {
+    memset(out_bmp, 0, sizeof(*out_bmp));
+    if (ctx == NULL || ctx->client == NULL || cover_key == NULL || cover_key[0] == '\0') {
+        return false;
+    }
+    char *path = (char *)wra_fast_alloc(&ctx->host, WRA_PATH_CAP);
+    if (path == NULL) {
+        return false;
+    }
+    bool ok = false;
+    if (wr_store_cover_path(ctx->client, cover_key, "a2l8", path, WRA_PATH_CAP) == WR_OK) {
+        FILE *fp = fopen(path, "rb");
+        if (fp != NULL) {
+            uint8_t hdr[8];
+            if (fread(hdr, 1u, sizeof(hdr), fp) == sizeof(hdr)
+                && memcmp(hdr, "A2L8", 4u) == 0) {
+                uint16_t w = (uint16_t)((uint16_t)hdr[4] | ((uint16_t)hdr[5] << 8));
+                uint16_t h = (uint16_t)((uint16_t)hdr[6] | ((uint16_t)hdr[7] << 8));
+                if (w > 0u && h > 0u && w <= 256u && h <= 384u) {
+                    size_t raw_bytes = (size_t)w * (size_t)h;
+                    uint8_t *raw_pix = (uint8_t *)wra_large_alloc(&ctx->host, raw_bytes);
+                    if (raw_pix != NULL) {
+                        if (fread(raw_pix, 1u, raw_bytes, fp) == raw_bytes
+                            && fgetc(fp) == EOF && !ferror(fp)) {
+                            if (w <= WRA_COVER_MAX_W && h <= WRA_COVER_MAX_H) {
+                                out_bmp->pixels = raw_pix;
+                                out_bmp->width  = w;
+                                out_bmp->height = h;
+                                out_bmp->stride = w;
+                                raw_pix         = NULL;
+                                ok              = true;
+                            } else {
+                                uint32_t dw = w;
+                                uint32_t dh = h;
+                                if (dw > WRA_COVER_MAX_W) {
+                                    dh = (dh * WRA_COVER_MAX_W + dw / 2u) / dw;
+                                    dw = WRA_COVER_MAX_W;
+                                }
+                                if (dh > WRA_COVER_MAX_H) {
+                                    dw = (dw * WRA_COVER_MAX_H + dh / 2u) / dh;
+                                    dh = WRA_COVER_MAX_H;
+                                }
+                                if (dw == 0u) dw = 1u;
+                                if (dh == 0u) dh = 1u;
+                                uint8_t *dst_pix = (uint8_t *)wra_large_alloc(
+                                    &ctx->host, (size_t)dw * (size_t)dh);
+                                if (dst_pix != NULL) {
+                                    if (ikb_pixel_scale_box_l8(raw_pix, w, h, w,
+                                                               dst_pix, (uint16_t)dw, (uint16_t)dh,
+                                                               (uint16_t)dw) == IKB_OK) {
+                                        out_bmp->pixels = dst_pix;
+                                        out_bmp->width  = (uint16_t)dw;
+                                        out_bmp->height = (uint16_t)dh;
+                                        out_bmp->stride = (uint16_t)dw;
+                                        ok              = true;
+                                    } else {
+                                        wra_large_free(&ctx->host, dst_pix);
+                                    }
+                                }
+                            }
+                        }
+                        wra_large_free(&ctx->host, raw_pix);
+                    }
+                }
+            }
+            (void)fclose(fp);
+        }
+    }
+    wra_fast_free(&ctx->host, path);
+    return ok;
+}
+
+static void try_save_cover_a2l8_locked(wra_ctx_t *ctx, const char *cover_key,
+                                       const rd_bitmap_t *bmp) {
+    if (ctx == NULL || ctx->client == NULL || cover_key == NULL || cover_key[0] == '\0'
+        || bmp == NULL || bmp->pixels == NULL || bmp->width == 0u || bmp->height == 0u
+        || bmp->stride != bmp->width) {
+        return;
+    }
+    char *path = (char *)wra_fast_alloc(&ctx->host, WRA_PATH_CAP);
+    char *tmp  = (char *)wra_fast_alloc(&ctx->host, WRA_PATH_CAP + 8u);
+    if (path != NULL && tmp != NULL
+        && wr_store_cover_path(ctx->client, cover_key, "a2l8", path, WRA_PATH_CAP) == WR_OK) {
+        int tn = snprintf(tmp, WRA_PATH_CAP + 8u, "%s.tmp", path);
+        if (tn > 0 && (size_t)tn < WRA_PATH_CAP + 8u) {
+            FILE *fp = fopen(tmp, "wb");
+            if (fp != NULL) {
+                uint8_t hdr[8];
+                hdr[0] = 'A';
+                hdr[1] = '2';
+                hdr[2] = 'L';
+                hdr[3] = '8';
+                hdr[4] = (uint8_t)(bmp->width & 0xFFu);
+                hdr[5] = (uint8_t)((bmp->width >> 8) & 0xFFu);
+                hdr[6] = (uint8_t)(bmp->height & 0xFFu);
+                hdr[7] = (uint8_t)((bmp->height >> 8) & 0xFFu);
+                size_t nbytes = (size_t)bmp->width * (size_t)bmp->height;
+                bool wrote = (fwrite(hdr, 1u, sizeof(hdr), fp) == sizeof(hdr))
+                          && (fwrite(bmp->pixels, 1u, nbytes, fp) == nbytes)
+                          && (fflush(fp) == 0);
+                if (fclose(fp) != 0) {
+                    wrote = false;
+                }
+                if (wrote) {
+                    if (rename(tmp, path) != 0) {
+                        (void)remove(path);
+                        if (rename(tmp, path) != 0) {
+                            (void)remove(tmp);
+                        }
+                    }
+                } else {
+                    (void)remove(tmp);
+                }
+            }
+        }
+    }
+    wra_fast_free(&ctx->host, tmp);
+    wra_fast_free(&ctx->host, path);
+}
+
 /* -------------------------------------------------------------------------
  * `ibr_provider_t` VTable Methods
  * ------------------------------------------------------------------------- */
@@ -4724,6 +5247,7 @@ static bool wra_get_shelf_item(void *raw_ctx, uint32_t item_idx, ibr_list_item_t
         && ctx->client != NULL && ctx->host.pal != NULL
         && ctx->host.pal->image_decoder.decode != NULL) {
         it->cover_tried = true;
+        bool loaded_thumb = false;
         wra_blob_buf_t blob;
         memset(&blob, 0, sizeof(blob));
         blob.host = &ctx->host;
@@ -4731,13 +5255,25 @@ static bool wra_get_shelf_item(void *raw_ctx, uint32_t item_idx, ibr_list_item_t
         wra_mutex_lock(&ctx->client_lock);
         void *stok = NULL;
         if (wra_storage_begin(ctx, &stok)) {
-            rc = wr_image_read(ctx->client, it->cover_key, on_image_blob_chunk, &blob);
+            loaded_thumb = try_load_cover_a2l8_locked(ctx, it->cover_key, &it->cover);
+            if (!loaded_thumb) {
+                rc = wr_image_read(ctx->client, it->cover_key, on_image_blob_chunk, &blob);
+            }
             wra_storage_end(ctx, stok);
         }
         wra_mutex_unlock(&ctx->client_lock);
-        if (rc == WR_OK && !blob.oom && blob.data != NULL && blob.len >= 16u) {
+        if (!loaded_thumb && rc == WR_OK && !blob.oom && blob.data != NULL && blob.len >= 16u) {
             decode_blob_to_scaled_l8(ctx, blob.data, blob.len,
                                      WRA_COVER_MAX_W, WRA_COVER_MAX_H, &it->cover);
+            if (it->cover.pixels != NULL) {
+                wra_mutex_lock(&ctx->client_lock);
+                void *stok2 = NULL;
+                if (wra_storage_begin(ctx, &stok2)) {
+                    try_save_cover_a2l8_locked(ctx, it->cover_key, &it->cover);
+                    wra_storage_end(ctx, stok2);
+                }
+                wra_mutex_unlock(&ctx->client_lock);
+            }
         }
         wra_large_free(&ctx->host, blob.data);
     }
@@ -4843,18 +5379,25 @@ static ikb_err_t wra_init(void **out_ctx, const ibr_host_t *host) {
     ctx->builtin_hal.now_ms       = wra_hal_now_ms;
     ctx->builtin_hal.random_bytes = wra_hal_random_bytes;
 
-    ctx->client = wr_client_create(&ctx->builtin_hal, NULL);
-    if (ctx->client == NULL) {
-        if (ctx->http_backend != NULL && ctx->http_backend->destroy_ctx != NULL
-            && ctx->http_backend_ctx != NULL) {
-            ctx->http_backend->destroy_ctx(ctx->http_backend_ctx);
+    if (g_initial_client != NULL) {
+        ctx->client            = g_initial_client;
+        ctx->owns_client       = g_initial_client_owned;
+        g_initial_client       = NULL;
+        g_initial_client_owned = false;
+    } else {
+        ctx->client = wr_client_create(&ctx->builtin_hal, NULL);
+        if (ctx->client == NULL) {
+            if (ctx->http_backend != NULL && ctx->http_backend->destroy_ctx != NULL
+                && ctx->http_backend_ctx != NULL) {
+                ctx->http_backend->destroy_ctx(ctx->http_backend_ctx);
+            }
+            wra_mutex_destroy(&ctx->job_lock);
+            wra_mutex_destroy(&ctx->client_lock);
+            wra_fast_free(host, ctx);
+            return IKB_ERR_NOMEM;
         }
-        wra_mutex_destroy(&ctx->job_lock);
-        wra_mutex_destroy(&ctx->client_lock);
-        wra_fast_free(host, ctx);
-        return IKB_ERR_NOMEM;
+        ctx->owns_client = true;
     }
-    ctx->owns_client = true;
 
     bool logged = false;
     if (ctx->cache_dir[0] != '\0') {
