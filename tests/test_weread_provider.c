@@ -858,9 +858,25 @@ static void run_dual_entry_acceptance_suite(bool use_dynamic_plugin,
     CHECK(row0.cover != NULL && row0.cover->pixels != NULL && row0.cover->width > 0u);
 
     /* =====================================================================
-     * SCENARIO 1: Select BookA, Turn Pages, Exit, Reopen (Pixel Identity)
-     *             & Font-Size Resize (28px -> 38px) Anchor Invariance
+     * SCENARIO 1: Select BookA -> Immediate On-Open Prefetch of Pending 102,
+     *             Turn Pages, Exit, Reopen (Pixel Identity) & Font Resize
      * ===================================================================== */
+    wr_hal_t ihal;
+    wr_client_t *ic = open_inspector_client(cache_dir, &ihal);
+    CHECK(ic != NULL);
+
+    wr_book_t book_a;
+    memset(&book_a, 0, sizeof(book_a));
+    snprintf(book_a.book_id, sizeof(book_a.book_id), "%s", "BOOK_A");
+    book_a.version = 1;
+    book_a.format  = WR_FORMAT_EPUB;
+
+    char ikc_a_102[640];
+    char wrz_a_102[640];
+    CHECK(wr_ikc_chapter_path(ic, &book_a, 102, ikc_a_102, sizeof(ikc_a_102)) == WR_OK);
+    CHECK(wr_raw_chapter_path(ic, &book_a, 102, wrz_a_102, sizeof(wrz_a_102)) == WR_OK);
+    CHECK(!file_exists_reg(ikc_a_102) && file_exists_reg(wrz_a_102));
+
     CHECK(shell_select_list_item_matching(shell, prov, pctx, "甲书"));
     CHECK(ibr_shell_active_view_kind(shell) == IBR_VIEW_READER);
 
@@ -870,9 +886,20 @@ static void run_dual_entry_acceptance_suite(bool use_dynamic_plugin,
     uint32_t pages_at_28px = sess->cur.layout.page_count;
     CHECK(pages_at_28px >= 4u);
 
+    /* Immediate on-open prefetch MUST materialize pending 102.wrz -> 102.ikc on Page 0! */
+    pal.task.wait_idle(pal.task.ctx);
+    CHECK(ibr_shell_poll_providers(shell) == IKB_OK);
+    CHECK(file_exists_reg(ikc_a_102) && file_exists_reg(wrz_a_102));
+
+    /* Reopen once so catalog byte totals reflect materialized 102.ikc before pixel-identity check */
     ibr_event_t ev;
     memset(&ev, 0, sizeof(ev));
     ev.type = IBR_EVT_KEY;
+    ev.key  = IBR_KEY_BACK;
+    CHECK(ibr_shell_handle_event(shell, &ev, NULL) == IKB_OK);
+    CHECK(shell_select_list_item_matching(shell, prov, pctx, "甲书"));
+    CHECK(ibr_shell_active_view_kind(shell) == IBR_VIEW_READER);
+
     ev.key  = IBR_KEY_NEXT;
     for (int step = 0; step < 2; step++) {
         pal.task.wait_prerender(pal.task.ctx);
@@ -902,9 +929,6 @@ static void run_dual_entry_acceptance_suite(bool use_dynamic_plugin,
     CHECK(ibr_shell_handle_event(shell, &ev, NULL) == IKB_OK);
     CHECK(ibr_shell_active_view_kind(shell) == IBR_VIEW_LIST);
 
-    wr_hal_t ihal;
-    wr_client_t *ic = open_inspector_client(cache_dir, &ihal);
-    CHECK(ic != NULL);
     wr_position_t disk_wrp;
     CHECK(wr_sync_load_position(ic, "BOOK_A", 1, &disk_wrp) == WR_OK);
     CHECK((uint32_t)disk_wrp.uid == saved_pos.chapter_uid);
@@ -955,16 +979,7 @@ static void run_dual_entry_acceptance_suite(bool use_dynamic_plugin,
      *             Coalesced Background Materialization -> Exact Target Page
      *             + Reload I/O Fault Injection & Retry (uid=103 repair)
      * ===================================================================== */
-    wr_book_t book_a;
-    memset(&book_a, 0, sizeof(book_a));
-    snprintf(book_a.book_id, sizeof(book_a.book_id), "%s", "BOOK_A");
-    book_a.version = 1;
-    book_a.format  = WR_FORMAT_EPUB;
-
-    char ikc_a_102[640];
-    char wrz_a_102[640];
-    CHECK(wr_ikc_chapter_path(ic, &book_a, 102, ikc_a_102, sizeof(ikc_a_102)) == WR_OK);
-    CHECK(wr_raw_chapter_path(ic, &book_a, 102, wrz_a_102, sizeof(wrz_a_102)) == WR_OK);
+    (void)unlink(ikc_a_102);
     CHECK(!file_exists_reg(ikc_a_102) && file_exists_reg(wrz_a_102));
 
     /* Set BookA resume anchor to interior offset 1400 inside pending uid=102 */
@@ -2512,12 +2527,9 @@ static void run_p1_slow_network_for_entry(bool use_dynamic) {
     (void)unlink(ikc_103);
     (void)unlink(wrz_103);
 
-    /* Jump to chapter 102 via TOC, turn to last page -> triggers WRA_JOB_PREFETCH(103) */
+    /* Jump to chapter 102 via TOC -> immediately triggers WRA_JOB_PREFETCH(103)! */
     CHECK(de.prov->on_action(pctx, WRA_ACT_TOC) == IKB_OK);
     CHECK(ibr_shell_present_if_needed(shell) == IKB_OK);
-    CHECK(shell_select_list_item_matching(shell, de.prov, pctx, "第二章"));
-    sess = ibr_shell_reader_session(shell);
-    CHECK(sess != NULL && !sess->cur.missing && sess->cur.chapter_uid == 102u);
 
     pthread_mutex_lock(&st.mu);
     st.pause_dl   = true;
@@ -2525,10 +2537,9 @@ static void run_p1_slow_network_for_entry(bool use_dynamic) {
     st.release_dl = false;
     pthread_mutex_unlock(&st.mu);
 
-    uint32_t p102_cnt = sess->cur.layout.page_count;
-    for (uint32_t p = 1u; p < p102_cnt; p++) {
-        CHECK(ibr_shell_handle_event(shell, &ev_next, NULL) == IKB_OK);
-    }
+    CHECK(shell_select_list_item_matching(shell, de.prov, pctx, "第二章"));
+    sess = ibr_shell_reader_session(shell);
+    CHECK(sess != NULL && !sess->cur.missing && sess->cur.chapter_uid == 102u);
 
     pthread_mutex_lock(&st.mu);
     while (!st.dl_started) {
@@ -2749,7 +2760,14 @@ static bool build_tuned_600_610_chapter(wr_client_t *ic, const wr_book_t *book,
     lcfg.viewport_w    = 684u;
     lcfg.viewport_h    = 1216u;
     lcfg.base_size_px  = 28u;
+    /* Match ibr_core default preset (line_gap=15%, para_gap=42%, margins=24/20, bottom>=44) */
+    lcfg.line_gap      = (int16_t)((28u * 15u + 50u) / 100u);
+    lcfg.para_gap      = (int16_t)((28u * 42u + 50u) / 100u);
+    lcfg.margin_left   = 24u;
+    lcfg.margin_right  = 24u;
+    lcfg.margin_top    = 20u;
     lcfg.margin_bottom = 44u;
+    lcfg.cjk_latin_gap = 0;
 
     /* Probe exact non-wrapping lines per page using short 10-char lines ("0123456789\n") */
     char tuned[4096];
@@ -3121,14 +3139,14 @@ static void run_p1_late_materialize_for_entry(bool use_dynamic) {
     CHECK(wr_raw_chapter_unpack_to_ikc(ic, &book_a, 102) == WR_OK);
     int32_t cloud_u16 = -1;
     uint32_t expected_u8 = 0u;
-    for (uint32_t cand = 1200u; cand < 1220u; cand++) {
+    for (uint32_t cand = 3600u; cand < 3630u; cand++) {
         if (wr_ikb_chapter_utf8_to_utf16(ic, &book_a, 102, cand, &cloud_u16) == WR_OK
             && cloud_u16 > 0) {
             expected_u8 = cand;
             break;
         }
     }
-    CHECK(cloud_u16 > 0 && expected_u8 >= 1200u);
+    CHECK(cloud_u16 > 0 && expected_u8 >= 3600u);
 
     char ikc_a_102[640];
     CHECK(wr_ikc_chapter_path(ic, &book_a, 102, ikc_a_102, sizeof(ikc_a_102)) == WR_OK);
@@ -5855,7 +5873,7 @@ static void run_r2_p1_2_for_entry(bool use_dynamic) {
     ibr_shell_cfg_default(&scfg);
     scfg.pal                  = &pal;
     scfg.cache_dir            = cache_dir;
-    scfg.default_font_size_px = 28u;
+    scfg.default_font_size_px = 36u;
     scfg.enable_prerender     = false;
     ibr_shell_t *shell = NULL;
     CHECK(ibr_shell_create(&shell, &scfg) == IKB_OK);
@@ -5963,7 +5981,7 @@ static void run_r2_p1_2_for_entry(bool use_dynamic) {
             CHECK(sess != NULL && !sess->cur.missing && sess->cur.chapter_uid == 102u);
             CHECK(rd_session_get_page_info(sess, &pinfo) == IKB_OK);
             CHECK(expected_u8 >= pinfo.text_offset && expected_u8 < pinfo.text_end_offset);
-            CHECK(ibr_shell_set_font_size(shell, 28u) == IKB_OK);
+            CHECK(ibr_shell_set_font_size(shell, 36u) == IKB_OK);
         } else {
             /* First user page turn queues cleanly with base=600 and syncs 1 POST! */
             CHECK(ibr_shell_handle_event(shell, &ev_next, NULL) == IKB_OK);
@@ -6004,6 +6022,9 @@ static void run_r2_p1_2_for_entry(bool use_dynamic) {
         drain_manual_io_and_poll(pal_p, shell, 8);
         CHECK(ibr_shell_active_view_kind(shell) == IBR_VIEW_MODAL);
 
+        /* Ensure 102.ikc is unmaterialized (immediate prefetch may have unpacked 102.wrz
+         * while reading 101) so USE_CLOUD exercises the pending placeholder restore path. */
+        (void)unlink(ikc_102);
         CHECK(de.prov->on_action(pctx, WRA_ACT_CONFLICT_USE_CLOUD) == IKB_OK);
         CHECK(ibr_shell_present_if_needed(shell) == IKB_OK);
         CHECK(ibr_shell_reader_session(shell)->cur.missing
@@ -6204,7 +6225,7 @@ static void run_r2_p1_3_for_entry(bool use_dynamic) {
     ibr_shell_cfg_default(&scfg);
     scfg.pal                  = &pal;
     scfg.cache_dir            = cache_dir;
-    scfg.default_font_size_px = 28u;
+    scfg.default_font_size_px = 36u;
     scfg.enable_prerender     = false;
     ibr_shell_t *shell = NULL;
     CHECK(ibr_shell_create(&shell, &scfg) == IKB_OK);

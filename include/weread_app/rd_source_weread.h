@@ -77,6 +77,8 @@ void                rd_source_weread_set_chapter_error(rd_source_weread_t *src,
                                                        ikb_err_t err);
 void                rd_source_weread_clear_chapter_error(rd_source_weread_t *src,
                                                          uint32_t chapter_uid);
+void                rd_source_weread_mark_ready(rd_source_weread_t *src,
+                                                uint32_t chapter_uid);
 ikb_err_t           rd_source_weread_last_error(const rd_source_weread_t *src,
                                                 uint32_t *out_chapter_uid);
 size_t              rd_source_weread_open_handle_count(const rd_source_weread_t *src);

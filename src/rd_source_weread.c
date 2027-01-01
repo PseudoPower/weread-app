@@ -738,6 +738,23 @@ void rd_source_weread_clear_chapter_error(rd_source_weread_t *src,
     }
 }
 
+void rd_source_weread_mark_ready(rd_source_weread_t *src,
+                                 uint32_t chapter_uid) {
+    if (src == NULL) {
+        return;
+    }
+    for (uint32_t i = 0u; i < src->chapter_count; i++) {
+        if ((uint32_t)src->entries[i].chapter_uid == chapter_uid) {
+            src->entries[i].known_ready = 1u;
+            src->entries[i].last_err    = IKB_OK;
+        }
+    }
+    if (src->last_err_uid == chapter_uid) {
+        src->last_err     = IKB_OK;
+        src->last_err_uid = 0u;
+    }
+}
+
 ikb_err_t rd_source_weread_last_error(const rd_source_weread_t *src,
                                       uint32_t *out_chapter_uid) {
     if (src == NULL) {

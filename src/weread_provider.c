@@ -392,6 +392,7 @@ typedef struct wra_ctx_s {
     uint64_t                  shelf_sync_epoch;
     wr_session_t              pending_login_sess;
     uint64_t                  pending_login_epoch;
+    uint64_t                  active_host_doc_gen;
     uint64_t                  worker_prng_seq;
 
     wra_screen_t              screen;
@@ -4293,7 +4294,9 @@ static void wra_io_worker_fn(void *raw) {
     bool abort_early           = ctx->shutting_down || ctx->suspended
                                || (job->suspend_epoch != ctx->suspend_epoch)
                                || (is_online_job && job->online_epoch != ctx->online_epoch)
-                               || (kind == WRA_JOB_BATCH_CACHE && batch_epoch != ctx->batch_epoch);
+                               || (kind == WRA_JOB_BATCH_CACHE && batch_epoch != ctx->batch_epoch)
+                               || (kind == WRA_JOB_PREFETCH && job->host_doc_gen != 0ull
+                                   && job->host_doc_gen != ctx->active_host_doc_gen);
     wra_mutex_unlock(&ctx->job_lock);
 
     wra_worker_scratch_t *ws = NULL;
@@ -4532,6 +4535,9 @@ static void detach_active_doc(wra_ctx_t *ctx) {
     ctx->active_doc   = NULL;
     old->detached     = true;
     old->host_doc_gen = 0ull;
+    wra_mutex_lock(&ctx->job_lock);
+    ctx->active_host_doc_gen = 0ull;
+    wra_mutex_unlock(&ctx->job_lock);
     free_doc_cached_view(ctx, old);
 
     if (!old->shell_opened || old->shell_closed) {
@@ -4565,6 +4571,9 @@ static void destroy_all_docs_for_shutdown(wra_ctx_t *ctx) {
         ctx->active_doc   = NULL;
         act->detached     = true;
         act->host_doc_gen = 0ull;
+        wra_mutex_lock(&ctx->job_lock);
+        ctx->active_host_doc_gen = 0ull;
+        wra_mutex_unlock(&ctx->job_lock);
         destroy_doc_instance(ctx, act);
     }
     while (ctx->retired_docs != NULL) {
@@ -4608,6 +4617,11 @@ static void doc_on_opened(void *doc_ctx, uint64_t doc_generation) {
     doc->shell_opened = true;
     doc->host_doc_gen = doc_generation;
     doc->cur_uid      = doc->initial_pos.chapter_uid;
+    wra_mutex_lock(&ctx->job_lock);
+    if (ctx->active_doc == doc) {
+        ctx->active_host_doc_gen = doc_generation;
+    }
+    wra_mutex_unlock(&ctx->job_lock);
 
     if (doc->needs_cloud_fetch && wra_is_online(ctx) && ctx->http_backend != NULL) {
         doc->needs_cloud_fetch = false;
@@ -4892,6 +4906,7 @@ static void doc_on_close(void *doc_ctx) {
         doc->detached   = true;
 
         wra_mutex_lock(&ctx->job_lock);
+        ctx->active_host_doc_gen = 0ull;
         bool is_shutting_down = ctx->shutting_down;
         wra_mutex_unlock(&ctx->job_lock);
 
@@ -7798,6 +7813,9 @@ static void wra_on_poll(void *raw_ctx) {
 
         if (rec->kind == WRA_COMP_CHAPTER_READY) {
             uint32_t uid = rec->u.reader.chapter_uid;
+            if (doc->src != NULL) {
+                rd_source_weread_mark_ready(doc->src, uid);
+            }
             if (doc->cur_uid == uid) {
                 wra_notify_active_chapter_ready(ctx, doc, uid);
             } else if (ctx->host.notify_chapter_ready != NULL) {
