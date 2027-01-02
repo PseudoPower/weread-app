@@ -1,5 +1,6 @@
 #include "weread_app/weread_provider.h"
 #include "weread_app/rd_source_weread.h"
+#include "weread_app/wra_core.h"
 
 #include "ikb/ikb_codec.h"
 
@@ -26,7 +27,6 @@
 #define WRA_API_EXPORT
 #endif
 
-#define WRA_PATH_CAP             620u
 #define WRA_KV_MAX_ENTRIES       16u
 #define WRA_KV_KEY_CAP           48u
 #define WRA_KV_VAL_CAP           320u
@@ -36,12 +36,6 @@
 #define WRA_COVER_MAX_H          136u
 #define WRA_QR_MAX_DIM           280u
 #define WRA_QR_MAX_POLL_ROUNDS   20u
-#define WRA_SHELF_BATCH_SIZE     20u
-#define WRA_SHELF_COVER_WARM_MAX 10u
-#define WRA_SHELF_MAX_BOOKS      4096u
-#define WRA_MAX_DEFERRED_CONFLICTS 8u
-
-_Static_assert(WRA_SHELF_BATCH_SIZE <= 32u, "WRA_SHELF_BATCH_SIZE must fit in uint32_t mask");
 
 /* -------------------------------------------------------------------------
  * Portable Mutex (`pthread_mutex_t` on POSIX, FreeRTOS mutex on ESP-IDF)
@@ -351,15 +345,6 @@ typedef struct wra_doc_s {
     uint32_t            cached_view_uid;
 } wra_doc_t;
 
-typedef struct {
-    bool             active;
-    bool             dismissed_once;
-    char             account_vid[WR_MAX_VID_LEN];
-    wr_book_t        book;
-    wr_sync_record_t local_rec;
-    wr_progress_t    observed_cloud;
-} wra_deferred_conflict_t;
-
 typedef struct wra_ctx_s {
     ibr_host_t                host;
     wra_platform_hooks_t      platform_hooks;
@@ -415,7 +400,7 @@ typedef struct wra_ctx_s {
     wr_sync_record_t          conflict_local_rec;
     wr_progress_t             conflict_observed_cloud;
     char                      conflict_body[400];
-    wra_deferred_conflict_t   deferred_conflicts[WRA_MAX_DEFERRED_CONFLICTS];
+    wra_conflict_table_t      deferred_conflicts;
 
     /* Shelf state */
     wra_shelf_item_t         *shelf;
@@ -493,6 +478,7 @@ typedef struct wra_ctx_s {
     wr_progress_t             ui_cprog;
     char                      ui_path_a[WRA_PATH_CAP];
     char                      ui_path_b[WRA_PATH_CAP];
+    wra_sess_probe_t          ui_sess_probe;
 } wra_ctx_t;
 
 /* -------------------------------------------------------------------------
@@ -602,6 +588,29 @@ static bool wra_storage_begin(const wra_ctx_t *ctx, void **out_token) {
 static void wra_storage_end(const wra_ctx_t *ctx, void *token) {
     if (ctx != NULL && ctx->platform_hooks.storage_end != NULL) {
         ctx->platform_hooks.storage_end(ctx->platform_hooks.ctx, token);
+    }
+}
+
+static void wra_init_env(const wra_ctx_t *ctx, wra_env_t *out) {
+    if (out == NULL) {
+        return;
+    }
+    memset(out, 0, sizeof(*out));
+    if (ctx != NULL && ctx->host.pal != NULL) {
+        out->fast_alloc.alloc  = ctx->host.pal->fast_alloc.alloc;
+        out->fast_alloc.free   = ctx->host.pal->fast_alloc.free;
+        out->fast_alloc.ctx    = ctx->host.pal->fast_alloc.ctx;
+        out->large_alloc.alloc = ctx->host.pal->large_alloc.alloc;
+        out->large_alloc.free  = ctx->host.pal->large_alloc.free;
+        out->large_alloc.ctx   = ctx->host.pal->large_alloc.ctx;
+        out->fs.open_read      = ctx->host.pal->fs.open_read;
+        out->fs.close_io       = ctx->host.pal->fs.close_io;
+        out->fs.ctx            = ctx->host.pal->fs.ctx;
+    }
+    if (ctx != NULL) {
+        out->storage.begin = ctx->platform_hooks.storage_begin;
+        out->storage.end   = ctx->platform_hooks.storage_end;
+        out->storage.ctx   = ctx->platform_hooks.ctx;
     }
 }
 
@@ -1195,135 +1204,12 @@ static void wra_persist_refreshed_session(wra_ctx_t *ctx,
 /* -------------------------------------------------------------------------
  * Offline Session Discovery (`session.json`, `<subdir>/.vid`, `session.kv`)
  * ------------------------------------------------------------------------- */
-typedef struct {
-    char         buf[2048];
-    char         path[WRA_PATH_CAP];
-    char         sub_path[WRA_PATH_CAP];
-    wr_session_t sess;
-} wra_sess_probe_t;
-
-static bool extract_json_str_field(const char *json, const char *key,
-                                   char *out, size_t out_cap) {
-    if (json == NULL || key == NULL || out == NULL || out_cap == 0u) {
-        return false;
-    }
-    out[0] = '\0';
-    size_t klen = strlen(key);
-    const char *p = json;
-    while ((p = strstr(p, key)) != NULL) {
-        if (p > json && p[-1] == '"' && p[klen] == '"') {
-            const char *q = p + klen + 1u;
-            while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') q++;
-            if (*q == ':') {
-                q++;
-                while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') q++;
-                if (*q == '"') {
-                    q++;
-                    size_t o = 0u;
-                    while (*q != '\0' && *q != '"') {
-                        if (*q == '\\' && q[1] != '\0') {
-                            q++;
-                        }
-                        if (o + 1u < out_cap) {
-                            out[o++] = *q;
-                        }
-                        q++;
-                    }
-                    if (*q == '"') {
-                        out[o] = '\0';
-                        return o > 0u;
-                    }
-                }
-            }
-        }
-        p += klen;
-    }
-    return false;
-}
-
-static bool try_load_session_json(const char *json_path, wra_sess_probe_t *pr) {
-    FILE *fp = fopen(json_path, "rb");
-    if (fp == NULL) {
-        return false;
-    }
-    size_t n = fread(pr->buf, 1u, sizeof(pr->buf) - 1u, fp);
-    (void)fclose(fp);
-    if (n == 0u) {
-        return false;
-    }
-    pr->buf[n] = '\0';
-    memset(&pr->sess, 0, sizeof(pr->sess));
-    if (!extract_json_str_field(pr->buf, "vid", pr->sess.vid, sizeof(pr->sess.vid))) {
-        return false;
-    }
-    if (!extract_json_str_field(pr->buf, "access_token",
-                                pr->sess.access_token, sizeof(pr->sess.access_token))) {
-        (void)extract_json_str_field(pr->buf, "accessToken",
-                                     pr->sess.access_token, sizeof(pr->sess.access_token));
-    }
-    if (pr->sess.access_token[0] == '\0') {
-        snprintf(pr->sess.access_token, sizeof(pr->sess.access_token), "%s", "offline");
-    }
-    if (!extract_json_str_field(pr->buf, "refresh_token",
-                                pr->sess.refresh_token, sizeof(pr->sess.refresh_token))) {
-        (void)extract_json_str_field(pr->buf, "refreshToken",
-                                     pr->sess.refresh_token, sizeof(pr->sess.refresh_token));
-    }
-    if (!extract_json_str_field(pr->buf, "user_name",
-                                pr->sess.user_name, sizeof(pr->sess.user_name))) {
-        (void)extract_json_str_field(pr->buf, "userName",
-                                     pr->sess.user_name, sizeof(pr->sess.user_name));
-    }
-    return true;
-}
-
-static bool try_load_vid_marker(const char *vid_path, wra_sess_probe_t *pr) {
-    FILE *fp = fopen(vid_path, "rb");
-    if (fp == NULL) {
-        return false;
-    }
-    size_t n = fread(pr->buf, 1u, sizeof(pr->sess.vid) - 1u, fp);
-    (void)fclose(fp);
-    while (n > 0u && (pr->buf[n - 1u] == '\n' || pr->buf[n - 1u] == '\r' || pr->buf[n - 1u] == ' ')) {
-        n--;
-    }
-    if (n == 0u) {
-        return false;
-    }
-    pr->buf[n] = '\0';
-    memset(&pr->sess, 0, sizeof(pr->sess));
-    wra_copy_str(pr->sess.vid, sizeof(pr->sess.vid), pr->buf);
-    wra_copy_str(pr->sess.access_token, sizeof(pr->sess.access_token), "offline");
-    return true;
-}
-
 /* Caller holds ctx->client_lock and active storage transaction. */
 static void save_account_vid_marker(wra_ctx_t *ctx) {
-    if (ctx == NULL || ctx->client == NULL || !wr_client_is_logged_in(ctx->client)
-        || ctx->cache_dir[0] == '\0') {
+    if (ctx == NULL) {
         return;
     }
-    if (wr_store_account_dir(ctx->client, ctx->ui_path_a, sizeof(ctx->ui_path_a)) != WR_OK) {
-        return;
-    }
-    (void)wr_store_ensure_dir(ctx->ui_path_a);
-    struct stat st;
-    if (stat(ctx->ui_path_a, &st) != 0 || !S_ISDIR(st.st_mode)) {
-        return;
-    }
-    wr_client_get_session(ctx->client, &ctx->ui_sess);
-    if (ctx->ui_sess.vid[0] == '\0') {
-        return;
-    }
-    int n = snprintf(ctx->ui_path_b, sizeof(ctx->ui_path_b), "%s/.vid", ctx->ui_path_a);
-    if (n <= 0 || (size_t)n >= sizeof(ctx->ui_path_b)) {
-        return;
-    }
-    FILE *fp = fopen(ctx->ui_path_b, "wb");
-    if (fp != NULL) {
-        (void)fprintf(fp, "%s\n", ctx->ui_sess.vid);
-        (void)fclose(fp);
-    }
+    (void)wra_write_vid_marker(ctx->client, ctx->cache_dir, &ctx->ui_sess_probe);
 }
 
 /* Caller holds ctx->client_lock and active storage transaction. Removes .vid /
@@ -1333,21 +1219,7 @@ static void clear_account_vid_marker(wra_ctx_t *ctx) {
     if (ctx == NULL || ctx->cache_dir[0] == '\0') {
         return;
     }
-    if (ctx->client != NULL
-        && wr_store_account_dir(ctx->client, ctx->ui_path_a, sizeof(ctx->ui_path_a)) == WR_OK) {
-        int n = snprintf(ctx->ui_path_b, sizeof(ctx->ui_path_b), "%s/.vid", ctx->ui_path_a);
-        if (n > 0 && (size_t)n < sizeof(ctx->ui_path_b)) {
-            (void)remove(ctx->ui_path_b);
-        }
-        n = snprintf(ctx->ui_path_b, sizeof(ctx->ui_path_b), "%s/session.json", ctx->ui_path_a);
-        if (n > 0 && (size_t)n < sizeof(ctx->ui_path_b)) {
-            (void)remove(ctx->ui_path_b);
-        }
-    }
-    int rn = snprintf(ctx->ui_path_b, sizeof(ctx->ui_path_b), "%s/session.json", ctx->cache_dir);
-    if (rn > 0 && (size_t)rn < sizeof(ctx->ui_path_b)) {
-        (void)remove(ctx->ui_path_b);
-    }
+    wra_remove_vid_marker(ctx->client, ctx->cache_dir, &ctx->ui_sess_probe);
     if (ctx->kv_path[0] != '\0') {
         (void)remove(ctx->kv_path);
         int kn = snprintf(ctx->ui_path_b, sizeof(ctx->ui_path_b), "%s.tmp", ctx->kv_path);
@@ -1356,26 +1228,6 @@ static void clear_account_vid_marker(wra_ctx_t *ctx) {
         }
     }
     ctx->mem_kv_count = 0u;
-    DIR *dir = opendir(ctx->cache_dir);
-    if (dir != NULL) {
-        struct dirent *de = NULL;
-        while ((de = readdir(dir)) != NULL) {
-            if (de->d_name[0] == '.') {
-                continue;
-            }
-            int sn = snprintf(ctx->ui_path_b, sizeof(ctx->ui_path_b),
-                              "%s/%s/.vid", ctx->cache_dir, de->d_name);
-            if (sn > 0 && (size_t)sn < sizeof(ctx->ui_path_b)) {
-                (void)remove(ctx->ui_path_b);
-            }
-            sn = snprintf(ctx->ui_path_b, sizeof(ctx->ui_path_b),
-                          "%s/%s/session.json", ctx->cache_dir, de->d_name);
-            if (sn > 0 && (size_t)sn < sizeof(ctx->ui_path_b)) {
-                (void)remove(ctx->ui_path_b);
-            }
-        }
-        (void)closedir(dir);
-    }
 }
 
 static void auto_restore_offline_account(wra_ctx_t *ctx) {
@@ -1387,51 +1239,12 @@ static void auto_restore_offline_account(wra_ctx_t *ctx) {
     if (!wra_storage_begin(ctx, &stok)) {
         return;
     }
-    wra_sess_probe_t *pr = (wra_sess_probe_t *)wra_fast_alloc(&ctx->host, sizeof(*pr));
-    if (pr == NULL) {
-        wra_storage_end(ctx, stok);
-        return;
-    }
-    memset(pr, 0, sizeof(*pr));
-
-    bool found = false;
-    int n = snprintf(pr->path, sizeof(pr->path), "%s/session.json", ctx->cache_dir);
-    if (n > 0 && (size_t)n < sizeof(pr->path)) {
-        found = try_load_session_json(pr->path, pr);
-    }
-
-    if (!found) {
-        DIR *dir = opendir(ctx->cache_dir);
-        if (dir != NULL) {
-            struct dirent *de = NULL;
-            while (!found && (de = readdir(dir)) != NULL) {
-                if (de->d_name[0] == '.') {
-                    continue;
-                }
-                int sn = snprintf(pr->sub_path, sizeof(pr->sub_path),
-                                  "%s/%s/session.json", ctx->cache_dir, de->d_name);
-                if (sn > 0 && (size_t)sn < sizeof(pr->sub_path)
-                    && try_load_session_json(pr->sub_path, pr)) {
-                    found = true;
-                    break;
-                }
-                sn = snprintf(pr->sub_path, sizeof(pr->sub_path),
-                              "%s/%s/.vid", ctx->cache_dir, de->d_name);
-                if (sn > 0 && (size_t)sn < sizeof(pr->sub_path)
-                    && try_load_vid_marker(pr->sub_path, pr)) {
-                    found = true;
-                    break;
-                }
-            }
-            (void)closedir(dir);
-        }
-    }
+    bool found = wra_discover_offline_session(ctx->cache_dir, &ctx->ui_sess_probe);
     wra_storage_end(ctx, stok);
 
-    if (found && pr->sess.vid[0] != '\0') {
-        (void)wr_client_set_session(ctx->client, &pr->sess);
+    if (found && ctx->ui_sess_probe.sess.vid[0] != '\0') {
+        (void)wr_client_set_session(ctx->client, &ctx->ui_sess_probe.sess);
     }
-    wra_fast_free(&ctx->host, pr);
 }
 
 /* -------------------------------------------------------------------------
@@ -2153,27 +1966,17 @@ static void clear_all_deferred_conflicts(wra_ctx_t *ctx) {
     ctx->conflict_return_book_id[0]   = '\0';
     ctx->conflict_return_book_version = 0;
     memset(&ctx->conflict_return_pos, 0, sizeof(ctx->conflict_return_pos));
-    memset(ctx->deferred_conflicts, 0, sizeof(ctx->deferred_conflicts));
+    wra_conflicts_clear(&ctx->deferred_conflicts);
 }
 
 static wra_deferred_conflict_t *find_deferred_conflict(wra_ctx_t *ctx,
                                                        const char *account_vid,
                                                        const char *book_id,
                                                        int32_t version) {
-    if (ctx == NULL || book_id == NULL || book_id[0] == '\0') {
+    if (ctx == NULL) {
         return NULL;
     }
-    const char *vid = (account_vid != NULL) ? account_vid : "";
-    for (uint32_t i = 0u; i < WRA_MAX_DEFERRED_CONFLICTS; i++) {
-        wra_deferred_conflict_t *d = &ctx->deferred_conflicts[i];
-        if (d->active
-            && d->book.version == version
-            && strcmp(d->book.book_id, book_id) == 0
-            && strcmp(d->account_vid, vid) == 0) {
-            return d;
-        }
-    }
-    return NULL;
+    return wra_conflicts_find(&ctx->deferred_conflicts, account_vid, book_id, version);
 }
 
 static void upsert_deferred_conflict(wra_ctx_t *ctx,
@@ -2183,48 +1986,32 @@ static void upsert_deferred_conflict(wra_ctx_t *ctx,
                                      const wr_progress_t *observed,
                                      bool set_dismissed,
                                      bool dismissed_val) {
-    if (ctx == NULL || book == NULL || book->book_id[0] == '\0'
-        || local_rec == NULL || observed == NULL) {
+    if (ctx == NULL) {
         return;
     }
-    const char *vid = (account_vid != NULL) ? account_vid : "";
-    wra_deferred_conflict_t *slot = find_deferred_conflict(ctx, vid, book->book_id, book->version);
-    if (slot == NULL) {
-        for (uint32_t i = 0u; i < WRA_MAX_DEFERRED_CONFLICTS; i++) {
-            if (!ctx->deferred_conflicts[i].active) {
-                slot = &ctx->deferred_conflicts[i];
-                break;
-            }
-        }
-    }
-    if (slot == NULL) {
-        for (uint32_t i = 0u; i < WRA_MAX_DEFERRED_CONFLICTS; i++) {
-            if (ctx->deferred_conflicts[i].dismissed_once) {
-                slot = &ctx->deferred_conflicts[i];
-                break;
-            }
-        }
-    }
-    if (slot == NULL) {
-        slot = &ctx->deferred_conflicts[0];
-    }
-    bool prev_dismissed = slot->active ? slot->dismissed_once : false;
-    slot->active         = true;
-    slot->dismissed_once = set_dismissed ? dismissed_val : prev_dismissed;
-    wra_copy_str(slot->account_vid, sizeof(slot->account_vid), vid);
-    slot->book           = *book;
-    slot->local_rec      = *local_rec;
-    slot->observed_cloud = *observed;
+    wra_conflicts_upsert(&ctx->deferred_conflicts, account_vid, book,
+                         local_rec, observed, set_dismissed, dismissed_val);
 }
 
 static void remove_deferred_conflict(wra_ctx_t *ctx,
                                      const char *account_vid,
                                      const char *book_id,
                                      int32_t version) {
-    wra_deferred_conflict_t *d = find_deferred_conflict(ctx, account_vid, book_id, version);
-    if (d != NULL) {
-        memset(d, 0, sizeof(*d));
+    if (ctx == NULL) {
+        return;
     }
+    wra_conflicts_remove(&ctx->deferred_conflicts, account_vid, book_id, version);
+}
+
+static bool wra_get_shelf_book_version_cb(void *raw, const char *book_id,
+                                          int32_t *out_version) {
+    const wra_ctx_t *ctx = (const wra_ctx_t *)raw;
+    uint32_t sidx = find_shelf_idx_by_book_id(ctx, book_id);
+    if (ctx != NULL && sidx < ctx->shelf_count && out_version != NULL) {
+        *out_version = ctx->shelf[sidx].book.version;
+        return true;
+    }
+    return false;
 }
 
 static void prune_stale_deferred_conflicts(wra_ctx_t *ctx) {
@@ -2239,25 +2026,8 @@ static void prune_stale_deferred_conflicts(wra_ctx_t *ctx) {
     }
     wra_mutex_unlock(&ctx->client_lock);
 
-    for (uint32_t i = 0u; i < WRA_MAX_DEFERRED_CONFLICTS; i++) {
-        wra_deferred_conflict_t *d = &ctx->deferred_conflicts[i];
-        if (!d->active) {
-            continue;
-        }
-        bool stale = !logged
-                  || (d->account_vid[0] != '\0'
-                      && strcmp(d->account_vid, ctx->ui_sess.vid) != 0);
-        if (!stale) {
-            uint32_t sidx = find_shelf_idx_by_book_id(ctx, d->book.book_id);
-            if (sidx < ctx->shelf_count
-                && ctx->shelf[sidx].book.version != d->book.version) {
-                stale = true;
-            }
-        }
-        if (stale) {
-            memset(d, 0, sizeof(*d));
-        }
-    }
+    wra_conflicts_prune_stale(&ctx->deferred_conflicts, logged, ctx->ui_sess.vid,
+                              wra_get_shelf_book_version_cb, ctx);
 }
 
 static void present_conflict_modal(wra_ctx_t *ctx,
@@ -3181,137 +2951,18 @@ static bool submit_batch_cache_job(wra_ctx_t *ctx, uint64_t batch_epoch,
  * Worker Job Implementations (ALL Network Runs Without `client_lock`!)
  * ------------------------------------------------------------------------- */
 typedef struct {
-    const ibr_host_t *host;
-    char            (*ids)[WR_MAX_BOOK_ID_LEN];
-    size_t            count;
-    size_t            cap;
-    bool              oom;
-    wra_ctx_t        *ctx;
+    wra_ctx_t            *ctx;
     const wra_job_slot_t *job;
-} wra_id_vec_t;
+    bool                  check_online_epoch;
+} wra_job_abort_ctx_t;
 
-typedef struct {
-    const ibr_host_t *host;
-    wr_book_t        *items;
-    size_t            count;
-    size_t            cap;
-    bool              oom;
-    wra_ctx_t        *ctx;
-    const wra_job_slot_t *job;
-} wra_book_vec_t;
-
-typedef struct {
-    wra_book_vec_t *bv;
-    const char    **req_ids;
-    size_t          req_count;
-    uint32_t        matched_mask;
-    bool            unexpected_id;
-} wra_shelf_batch_verify_t;
-
-static bool on_sync_shelf_id(const wr_shelf_id_t *item, void *raw) {
-    wra_id_vec_t *v = (wra_id_vec_t *)raw;
-    if (wra_job_is_aborted(v->ctx, v->job, true)) {
-        return false;
-    }
-    if (item == NULL || item->book_id[0] == '\0') {
-        return true;
-    }
-    for (size_t i = 0u; i < v->count; i++) {
-        if (strcmp(v->ids[i], item->book_id) == 0) {
-            return true;
-        }
-    }
-    if (v->count >= WRA_SHELF_MAX_BOOKS) {
-        return false;
-    }
-    if (v->count >= v->cap) {
-        size_t ncap = (v->cap == 0u) ? 32u : (v->cap * 2u);
-        if (ncap > WRA_SHELF_MAX_BOOKS) {
-            ncap = WRA_SHELF_MAX_BOOKS;
-        }
-        char (*ni)[WR_MAX_BOOK_ID_LEN] = (char (*)[WR_MAX_BOOK_ID_LEN])wra_large_alloc(
-            v->host, ncap * WR_MAX_BOOK_ID_LEN);
-        if (ni == NULL) {
-            v->oom = true;
-            return false;
-        }
-        if (v->count > 0u) {
-            memcpy(ni, v->ids, v->count * WR_MAX_BOOK_ID_LEN);
-        }
-        wra_large_free(v->host, v->ids);
-        v->ids = ni;
-        v->cap = ncap;
-    }
-    wra_copy_str(v->ids[v->count], WR_MAX_BOOK_ID_LEN, item->book_id);
-    v->count++;
-    return true;
+static bool wra_job_abort_cb(void *raw) {
+    const wra_job_abort_ctx_t *ac = (const wra_job_abort_ctx_t *)raw;
+    return (ac == NULL) || wra_job_is_aborted(ac->ctx, ac->job, ac->check_online_epoch);
 }
 
-static bool on_sync_shelf_book(const wr_book_t *book, void *raw) {
-    wra_shelf_batch_verify_t *ver = (wra_shelf_batch_verify_t *)raw;
-    if (ver == NULL || ver->bv == NULL) {
-        return false;
-    }
-    wra_book_vec_t *v = ver->bv;
-    if (wra_job_is_aborted(v->ctx, v->job, true)) {
-        return false;
-    }
-    if (book == NULL || book->book_id[0] == '\0') {
-        ver->unexpected_id = true;
-        return true;
-    }
-
-    size_t match_idx = ver->req_count;
-    for (size_t j = 0u; j < ver->req_count; j++) {
-        if (ver->req_ids[j] != NULL && strcmp(ver->req_ids[j], book->book_id) == 0) {
-            match_idx = j;
-            break;
-        }
-    }
-    if (match_idx >= ver->req_count) {
-        ver->unexpected_id = true;
-        return true;
-    }
-
-    ver->matched_mask |= (1u << match_idx);
-
-    for (size_t i = 0u; i < v->count; i++) {
-        if (strcmp(v->items[i].book_id, book->book_id) == 0) {
-            v->items[i] = *book;
-            return true;
-        }
-    }
-    if (v->count >= WRA_SHELF_MAX_BOOKS) {
-        return false;
-    }
-    if (v->count >= v->cap) {
-        size_t ncap = (v->cap == 0u) ? 32u : (v->cap * 2u);
-        if (ncap > WRA_SHELF_MAX_BOOKS) {
-            ncap = WRA_SHELF_MAX_BOOKS;
-        }
-        wr_book_t *nb = (wr_book_t *)wra_large_alloc(v->host, ncap * sizeof(wr_book_t));
-        if (nb == NULL) {
-            v->oom = true;
-            return false;
-        }
-        if (v->count > 0u) {
-            memcpy(nb, v->items, v->count * sizeof(wr_book_t));
-        }
-        wra_large_free(v->host, v->items);
-        v->items = nb;
-        v->cap   = ncap;
-    }
-    v->items[v->count++] = *book;
-    return true;
-}
-
-static bool on_cover_probe_has_bytes(const uint8_t *data, size_t len, void *raw) {
-    (void)data;
-    bool *has_bytes = (bool *)raw;
-    if (len > 0u && has_bytes != NULL) {
-        *has_bytes = true;
-    }
-    return false; /* Stop after first chunk: presence confirmed */
+static bool wra_ctx_is_online_cb(void *raw) {
+    return wra_is_online((const wra_ctx_t *)raw);
 }
 
 typedef struct {
@@ -3325,22 +2976,20 @@ static bool wra_sync_guard_fn(void *raw) {
 }
 
 typedef struct {
-    wra_worker_hal_t  whal;
-    char              dev_id[WR_MAX_DEVICE_ID_LEN];
-    wr_session_t      seed_sess;
-    wr_session_t      after_sess;
-    wr_ikc_resolved_t res;
-    wr_sync_record_t  disk_rec;
-    wr_sync_record_t  sent_rec;
-    wr_progress_t     observed;
-    wr_qr_session_t   qr;
-    char              wx_code[128];
-    wra_completion_t         comp;
-    const char              *batch_ptrs[WRA_SHELF_BATCH_SIZE];
-    wra_shelf_batch_verify_t batch_verify;
-    char                     cov_key[WR_IMAGE_KEY_LEN];
-    wr_book_t                empty_book;
-    wr_chapter_t             batch_ch;
+    wra_worker_hal_t     whal;
+    char                 dev_id[WR_MAX_DEVICE_ID_LEN];
+    wr_session_t         seed_sess;
+    wr_session_t         after_sess;
+    wr_ikc_resolved_t    res;
+    wr_sync_record_t     disk_rec;
+    wr_sync_record_t     sent_rec;
+    wr_progress_t        observed;
+    wr_qr_session_t      qr;
+    char                 wx_code[128];
+    wra_completion_t     comp;
+    wr_chapter_t         batch_ch;
+    wra_shelf_sync_cfg_t shelf_cfg;
+    wra_chapter_op_cfg_t chapter_op;
 
     /* Optional chained job to submit right after releasing current job slot */
     wra_job_kind_t    chain_kind;
@@ -3561,141 +3210,20 @@ static wr_err_t worker_run_shelf_sync(wra_ctx_t *ctx, const wra_job_slot_t *job,
         return WR_ERR_NOMEM;
     }
 
-    wra_id_vec_t idv;
-    memset(&idv, 0, sizeof(idv));
-    idv.host = &ctx->host;
-    idv.ctx  = ctx;
-    idv.job  = job;
+    wra_job_abort_ctx_t abort_ctx = { ctx, job, true };
+    memset(&ws->shelf_cfg, 0, sizeof(ws->shelf_cfg));
+    wra_init_env(ctx, &ws->shelf_cfg.env);
+    ws->shelf_cfg.cover_warm_max = WRA_SHELF_COVER_WARM_MAX;
+    ws->shelf_cfg.is_aborted     = wra_job_abort_cb;
+    ws->shelf_cfg.abort_ctx      = &abort_ctx;
 
-    int64_t synckey = 0;
-    int32_t book_cnt = 0;
-    wr_err_t rc = wr_shelf_sync_ids(wc, 0, on_sync_shelf_id, &idv, &synckey, &book_cnt);
-    if (rc == WR_ERR_AUTH_EXPIRED && wr_client_is_logged_in(wc)
-        && !wra_job_is_aborted(ctx, job, true)) {
-        if (wr_auth_refresh(wc, "/shelf/sync") == WR_OK) {
-            idv.count = 0u;
-            idv.oom   = false;
-            rc = wr_shelf_sync_ids(wc, 0, on_sync_shelf_id, &idv, &synckey, &book_cnt);
-        }
-    }
-    if (idv.oom) {
-        rc = WR_ERR_NOMEM;
-    }
-
-    wra_book_vec_t bv;
-    memset(&bv, 0, sizeof(bv));
-    bv.host = &ctx->host;
-    bv.ctx  = ctx;
-    bv.job  = job;
-
-    if (rc == WR_OK && !wra_job_is_aborted(ctx, job, true)) {
-        for (size_t off = 0u; off < idv.count; off += WRA_SHELF_BATCH_SIZE) {
-            if (wra_job_is_aborted(ctx, job, true)) {
-                rc = WR_ERR_ABORTED;
-                break;
-            }
-            size_t batch_n = idv.count - off;
-            if (batch_n > WRA_SHELF_BATCH_SIZE) {
-                batch_n = WRA_SHELF_BATCH_SIZE;
-            }
-            for (size_t j = 0u; j < batch_n; j++) {
-                ws->batch_ptrs[j] = idv.ids[off + j];
-            }
-            size_t prev_cnt = bv.count;
-            memset(&ws->batch_verify, 0, sizeof(ws->batch_verify));
-            ws->batch_verify.bv        = &bv;
-            ws->batch_verify.req_ids   = ws->batch_ptrs;
-            ws->batch_verify.req_count = batch_n;
-            rc = wr_shelf_fetch_books(wc, ws->batch_ptrs, batch_n,
-                                      on_sync_shelf_book, &ws->batch_verify);
-            if (rc == WR_ERR_AUTH_EXPIRED && wr_client_is_logged_in(wc)
-                && !wra_job_is_aborted(ctx, job, true)) {
-                if (wr_auth_refresh(wc, "/shelf/syncbook") == WR_OK) {
-                    bv.count                       = prev_cnt;
-                    bv.oom                         = false;
-                    ws->batch_verify.matched_mask  = 0u;
-                    ws->batch_verify.unexpected_id = false;
-                    rc = wr_shelf_fetch_books(wc, ws->batch_ptrs, batch_n,
-                                              on_sync_shelf_book, &ws->batch_verify);
-                }
-            }
-            if (bv.oom) {
-                rc = WR_ERR_NOMEM;
-            }
-            if (rc == WR_OK) {
-                uint32_t expected_mask = (batch_n == 32u)
-                                       ? UINT32_MAX
-                                       : ((1u << batch_n) - 1u);
-                if (ws->batch_verify.matched_mask != expected_mask
-                    || ws->batch_verify.unexpected_id) {
-                    rc = WR_ERR_SERVER;
-                }
-            }
-            if (rc != WR_OK) {
-                /* Atomic snapshot guarantee: abort immediately without touching disk! */
-                break;
-            }
-        }
-    }
-
-    if (rc == WR_OK && bv.count != idv.count) {
-        rc = WR_ERR_SERVER;
-    }
-
-    /* Atomic commit: persist meta.json + shelf.jsonl ONLY after ALL batches succeed! */
-    if (rc == WR_OK && !wra_job_is_aborted(ctx, job, true)) {
-        void *stok = NULL;
-        if (!wra_storage_begin(ctx, &stok)) {
-            rc = WR_ERR_STORAGE;
-        } else {
-            (void)wr_store_migrate_v2(wc);
-            for (size_t i = 0u; i < bv.count; i++) {
-                (void)wr_store_save_book_meta(wc, &bv.items[i]);
-            }
-            memset(&ws->empty_book, 0, sizeof(ws->empty_book));
-            rc = wr_store_save_shelf(wc, (bv.count > 0u) ? bv.items : &ws->empty_book, bv.count);
-            wra_storage_end(ctx, stok);
-        }
-    }
-
-    /* Best-effort cover warm for up to 10 books (non-fatal if any cover fails!). */
-    if (rc == WR_OK && !wra_job_is_aborted(ctx, job, true)) {
-        size_t warmed = 0u;
-        for (size_t i = 0u; i < bv.count && warmed < WRA_SHELF_COVER_WARM_MAX; i++) {
-            if (wra_job_is_aborted(ctx, job, true)) {
-                break;
-            }
-            if (bv.items[i].cover[0] == '\0') {
-                continue;
-            }
-            ws->cov_key[0] = '\0';
-            if (!wr_book_cover_key(&bv.items[i], ws->cov_key)) {
-                continue;
-            }
-            bool already_cached = false;
-            void *stok = NULL;
-            if (wra_storage_begin(ctx, &stok)) {
-                (void)wr_image_read(wc, ws->cov_key, on_cover_probe_has_bytes, &already_cached);
-                wra_storage_end(ctx, stok);
-            }
-            if (!already_cached && !wra_job_is_aborted(ctx, job, true)) {
-                void *stok2 = NULL;
-                if (wra_storage_begin(ctx, &stok2)) {
-                    (void)wr_book_cover(wc, &bv.items[i], ws->cov_key);
-                    wra_storage_end(ctx, stok2);
-                }
-            }
-            warmed++;
-        }
-    }
+    wr_err_t rc = wra_shelf_sync_run(wc, &ws->shelf_cfg);
 
     bool still_logged = wr_client_is_logged_in(wc);
     if (still_logged) {
         wr_client_get_session(wc, &ws->after_sess);
     }
     wr_client_destroy(wc);
-    wra_large_free(&ctx->host, bv.items);
-    wra_large_free(&ctx->host, idv.ids);
 
     if (wra_job_is_aborted(ctx, job, true)) {
         return WR_ERR_ABORTED;
@@ -3735,46 +3263,19 @@ static wr_err_t worker_run_materialize(wra_ctx_t *ctx, const wra_job_slot_t *job
         return WR_ERR_NOMEM;
     }
 
-    wr_err_t rc = WR_ERR_STORAGE;
-    bool ready = false;
-    wr_ikc_source_t src_kind = WR_IKC_MISSING;
+    wra_job_abort_ctx_t abort_ctx = { ctx, job, false };
+    memset(&ws->chapter_op, 0, sizeof(ws->chapter_op));
+    wra_init_env(ctx, &ws->chapter_op.env);
+    ws->chapter_op.book        = &job->u.reader.book;
+    ws->chapter_op.chapter     = &job->u.reader.chapter;
+    ws->chapter_op.chapter_uid = uid;
+    ws->chapter_op.is_online   = wra_ctx_is_online_cb;
+    ws->chapter_op.online_ctx  = ctx;
+    ws->chapter_op.is_aborted  = wra_job_abort_cb;
+    ws->chapter_op.abort_ctx   = &abort_ctx;
 
-    void *stok = NULL;
-    if (wra_storage_begin(ctx, &stok)) {
-        rc = wr_ikb_resolve_chapter(wc, &job->u.reader.book, (int32_t)uid, &ws->res);
-        if (rc == WR_OK) {
-            src_kind = ws->res.source;
-            ready    = wr_ikc_resolved_is_ready(&ws->res);
-            if (!ready && src_kind != WR_IKC_MISSING) {
-                rc = wr_ikb_materialize_chapter(wc, &job->u.reader.book,
-                                                (int32_t)uid, &ws->res);
-                ready = (rc == WR_OK && wr_ikc_resolved_is_ready(&ws->res));
-            }
-        }
-        wra_storage_end(ctx, stok);
-    }
-
-    if (rc == WR_OK && !ready && src_kind == WR_IKC_MISSING) {
-        if (wra_is_online(ctx)) {
-            /* Download & unpack raw chapter WITHOUT holding ctx->client_lock! */
-            void *st2 = NULL;
-            if (!wra_storage_begin(ctx, &st2)) {
-                rc = WR_ERR_STORAGE;
-            } else {
-                rc = wr_raw_chapter_save(wc, &job->u.reader.book, &job->u.reader.chapter);
-                if (rc == WR_OK && !wra_job_is_aborted(ctx, job, false)) {
-                    rc = wr_raw_chapter_unpack_to_ikc(wc, &job->u.reader.book, (int32_t)uid);
-                }
-                if (rc == WR_OK && !wra_job_is_aborted(ctx, job, false)) {
-                    rc = wr_ikb_resolve_chapter(wc, &job->u.reader.book, (int32_t)uid, &ws->res);
-                    ready = (rc == WR_OK && wr_ikc_resolved_is_ready(&ws->res));
-                }
-                wra_storage_end(ctx, st2);
-            }
-        } else {
-            rc = WR_ERR_HTTP;
-        }
-    }
+    wr_err_t rc = wra_chapter_materialize_run(wc, &ws->chapter_op, &ws->res);
+    bool ready  = (rc == WR_OK && wr_ikc_resolved_is_ready(&ws->res));
 
     bool still_logged = wr_client_is_logged_in(wc);
     if (still_logged) {
@@ -3839,12 +3340,18 @@ static wr_err_t worker_run_repair_images(wra_ctx_t *ctx, const wra_job_slot_t *j
         return WR_ERR_NOMEM;
     }
 
-    wr_err_t rc = WR_ERR_STORAGE;
-    void *stok = NULL;
-    if (wra_storage_begin(ctx, &stok)) {
-        rc = wr_ikc_repair_missing_images(wc, &job->u.reader.book, &job->u.reader.chapter);
-        wra_storage_end(ctx, stok);
-    }
+    wra_job_abort_ctx_t abort_ctx = { ctx, job, false };
+    memset(&ws->chapter_op, 0, sizeof(ws->chapter_op));
+    wra_init_env(ctx, &ws->chapter_op.env);
+    ws->chapter_op.book        = &job->u.reader.book;
+    ws->chapter_op.chapter     = &job->u.reader.chapter;
+    ws->chapter_op.chapter_uid = job->u.reader.chapter_uid;
+    ws->chapter_op.is_online   = wra_ctx_is_online_cb;
+    ws->chapter_op.online_ctx  = ctx;
+    ws->chapter_op.is_aborted  = wra_job_abort_cb;
+    ws->chapter_op.abort_ctx   = &abort_ctx;
+
+    wr_err_t rc = wra_chapter_repair_images_run(wc, &ws->chapter_op);
 
     bool still_logged = wr_client_is_logged_in(wc);
     if (still_logged) {

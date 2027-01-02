@@ -38,7 +38,7 @@ typedef struct rd_wr_handle_s {
 } rd_wr_handle_t;
 
 struct rd_source_weread_s {
-    const ibr_pal_t    *pal;
+    wra_env_t           env;
     wr_client_t        *client;
     char                account_vid[WR_MAX_VID_LEN];
     wr_book_t           book;
@@ -69,42 +69,6 @@ struct rd_source_weread_s {
     uint8_t             view_ring_next;
 };
 
-static void *src_fast_alloc(const ibr_pal_t *pal, size_t sz) {
-    if (pal != NULL && pal->fast_alloc.alloc != NULL) {
-        return pal->fast_alloc.alloc(pal->fast_alloc.ctx, sz);
-    }
-    return NULL;
-}
-
-static void src_fast_free(const ibr_pal_t *pal, void *ptr) {
-    if (ptr != NULL && pal != NULL && pal->fast_alloc.free != NULL) {
-        pal->fast_alloc.free(pal->fast_alloc.ctx, ptr);
-    }
-}
-
-static void *src_entries_alloc(const ibr_pal_t *pal, size_t sz, bool *out_large) {
-    *out_large = false;
-    if (pal != NULL && pal->large_alloc.alloc != NULL && pal->large_alloc.free != NULL) {
-        void *p = pal->large_alloc.alloc(pal->large_alloc.ctx, sz);
-        if (p != NULL) {
-            *out_large = true;
-            return p;
-        }
-    }
-    return src_fast_alloc(pal, sz);
-}
-
-static void src_entries_free(const ibr_pal_t *pal, void *ptr, bool from_large) {
-    if (ptr == NULL || pal == NULL) {
-        return;
-    }
-    if (from_large && pal->large_alloc.free != NULL) {
-        pal->large_alloc.free(pal->large_alloc.ctx, ptr);
-    } else {
-        src_fast_free(pal, ptr);
-    }
-}
-
 static bool src_str_pool_add(rd_source_weread_t *src, const char *s, size_t max_len,
                              uint32_t *out_off) {
     *out_off = RD_WR_STR_EMPTY;
@@ -132,14 +96,14 @@ static bool src_str_pool_add(rd_source_weread_t *src, const char *s, size_t max_
             ncap *= 2u;
         }
         bool nlarge = false;
-        char *np = (char *)src_entries_alloc(src->pal, ncap, &nlarge);
+        char *np = (char *)wra_env_large_alloc(&src->env, ncap, &nlarge);
         if (np == NULL) {
             return false;
         }
         if (src->str_pool_len > 0u) {
             memcpy(np, src->str_pool, src->str_pool_len);
         }
-        src_entries_free(src->pal, src->str_pool, src->str_pool_from_large);
+        wra_env_large_free(&src->env, src->str_pool, src->str_pool_from_large);
         src->str_pool            = np;
         src->str_pool_from_large = nlarge;
         src->str_pool_cap        = ncap;
@@ -269,22 +233,22 @@ static void close_and_free_handle(rd_source_weread_t *src, rd_wr_handle_t *h) {
     }
 
     if (h->using_pal_fs) {
-        if (src->pal != NULL && src->pal->fs.close_io != NULL && h->pal_io.ctx != NULL) {
-            src->pal->fs.close_io(src->pal->fs.ctx, &h->pal_io);
+        if (src->env.fs.close_io != NULL && h->pal_io.ctx != NULL) {
+            src->env.fs.close_io(src->env.fs.ctx, &h->pal_io);
         }
     } else if (h->stdio_fp != NULL) {
         (void)fclose(h->stdio_fp);
         h->stdio_fp = NULL;
     }
 
-    src_fast_free(src->pal, h);
+    wra_env_fast_free(&src->env, h);
 }
 
 static ikb_err_t open_handle_for_path(rd_source_weread_t *src, const char *path,
                                       uint32_t chapter_index, uint32_t chapter_uid,
                                       rd_wr_handle_t **out_h) {
     *out_h = NULL;
-    rd_wr_handle_t *h = (rd_wr_handle_t *)src_fast_alloc(src->pal, sizeof(*h));
+    rd_wr_handle_t *h = (rd_wr_handle_t *)wra_env_fast_alloc(&src->env, sizeof(*h));
     if (h == NULL) {
         return IKB_ERR_NOMEM;
     }
@@ -293,28 +257,28 @@ static ikb_err_t open_handle_for_path(rd_source_weread_t *src, const char *path,
     h->chapter_index = chapter_index;
     h->chapter_uid   = chapter_uid;
 
-    if (src->pal->fs.open_read != NULL) {
-        ikb_err_t err = src->pal->fs.open_read(src->pal->fs.ctx, path, &h->pal_io);
+    if (src->env.fs.open_read != NULL) {
+        ikb_err_t err = src->env.fs.open_read(src->env.fs.ctx, path, &h->pal_io);
         if (err != IKB_OK) {
-            src_fast_free(src->pal, h);
+            wra_env_fast_free(&src->env, h);
             return err;
         }
         h->using_pal_fs = true;
     } else {
         FILE *fp = fopen(path, "rb");
         if (fp == NULL) {
-            src_fast_free(src->pal, h);
+            wra_env_fast_free(&src->env, h);
             return IKB_ERR_IO;
         }
         if (fseek(fp, 0, SEEK_END) != 0) {
             (void)fclose(fp);
-            src_fast_free(src->pal, h);
+            wra_env_fast_free(&src->env, h);
             return IKB_ERR_IO;
         }
         long sz = ftell(fp);
         if (sz < 0 || fseek(fp, 0, SEEK_SET) != 0) {
             (void)fclose(fp);
-            src_fast_free(src->pal, h);
+            wra_env_fast_free(&src->env, h);
             return IKB_ERR_IO;
         }
         h->stdio_fp     = fp;
@@ -401,8 +365,15 @@ static ikb_err_t wr_src_open_chapter(void *ctx, uint32_t index, ikc_reader_t *ou
         return IKB_ERR_ABORTED;
     }
 
+    void *stok = NULL;
+    if (!wra_env_storage_begin(&src->env, &stok)) {
+        src_client_unlock(src);
+        record_chapter_err(src, e, (uint32_t)uid, IKB_ERR_IO);
+        return IKB_ERR_IO;
+    }
     memset(&src->scratch_res, 0, sizeof(src->scratch_res));
     wr_err_t rc = wr_ikb_resolve_chapter(src->client, &src->book, uid, &src->scratch_res);
+    wra_env_storage_end(&src->env, stok);
     if (rc != WR_OK) {
         src_client_unlock(src);
         ikb_err_t merr = rd_source_weread_map_wr_err(rc);
@@ -485,36 +456,37 @@ static void wr_src_close_chapter(void *ctx, uint32_t index, ikc_reader_t *ch) {
 /* -------------------------------------------------------------------------
  * Public Lifecycle & Diagnostics
  * ------------------------------------------------------------------------- */
-ikb_err_t rd_source_weread_create(rd_source_weread_t **out_src,
-                                  const rd_source_weread_cfg_t *cfg,
-                                  rd_source_t *out_rd_source) {
+ikb_err_t rd_source_weread_create_env(rd_source_weread_t **out_src,
+                                      const rd_source_weread_env_cfg_t *cfg,
+                                      rd_source_t *out_rd_source) {
     if (out_src != NULL) {
         *out_src = NULL;
     }
     if (out_src == NULL || cfg == NULL || out_rd_source == NULL
-        || cfg->pal == NULL || cfg->client == NULL || cfg->book == NULL
+        || cfg->client == NULL || cfg->book == NULL
         || cfg->book->book_id[0] == '\0'
         || (cfg->chapters == NULL && cfg->chapter_iter == NULL)
         || cfg->chapter_count == 0u
         || cfg->chapter_count > (uint32_t)WR_SYNC_MAX_CHAPTERS
-        || cfg->pal->fast_alloc.alloc == NULL || cfg->pal->fast_alloc.free == NULL) {
+        || cfg->env.fast_alloc.alloc == NULL || cfg->env.fast_alloc.free == NULL) {
         return IKB_ERR_INVALID_ARG;
     }
 
     memset(out_rd_source, 0, sizeof(*out_rd_source));
 
-    rd_source_weread_t *src = (rd_source_weread_t *)src_fast_alloc(cfg->pal, sizeof(*src));
+    rd_source_weread_t *src = (rd_source_weread_t *)wra_env_fast_alloc(&cfg->env, sizeof(*src));
     if (src == NULL) {
         return IKB_ERR_NOMEM;
     }
     memset(src, 0, sizeof(*src));
-    src->pal = cfg->pal;
+    src->env = cfg->env;
 
     size_t entries_bytes = (size_t)cfg->chapter_count * sizeof(rd_wr_entry_t);
     bool from_large = false;
-    rd_wr_entry_t *entries = (rd_wr_entry_t *)src_entries_alloc(cfg->pal, entries_bytes, &from_large);
+    rd_wr_entry_t *entries = (rd_wr_entry_t *)wra_env_large_alloc(
+        &cfg->env, entries_bytes, &from_large);
     if (entries == NULL) {
-        src_fast_free(cfg->pal, src);
+        wra_env_fast_free(&cfg->env, src);
         return IKB_ERR_NOMEM;
     }
     memset(entries, 0, entries_bytes);
@@ -530,7 +502,7 @@ ikb_err_t rd_source_weread_create(rd_source_weread_t **out_src,
         init_pool = 256u * 1024u;
     }
     bool pool_large = false;
-    char *pool = (char *)src_entries_alloc(cfg->pal, init_pool, &pool_large);
+    char *pool = (char *)wra_env_large_alloc(&cfg->env, init_pool, &pool_large);
     if (pool != NULL) {
         src->str_pool            = pool;
         src->str_pool_from_large = pool_large;
@@ -548,17 +520,17 @@ ikb_err_t rd_source_weread_create(rd_source_weread_t **out_src,
             memset(&iter_meta, 0, sizeof(iter_meta));
             if (!cfg->chapter_iter(i, &src->view_ring[0], &iter_meta, &has_iter_meta,
                                    cfg->chapter_iter_ctx)) {
-                src_entries_free(cfg->pal, src->str_pool, src->str_pool_from_large);
-                src_entries_free(cfg->pal, entries, from_large);
-                src_fast_free(cfg->pal, src);
+                wra_env_large_free(&cfg->env, src->str_pool, src->str_pool_from_large);
+                wra_env_large_free(&cfg->env, entries, from_large);
+                wra_env_fast_free(&cfg->env, src);
                 return IKB_ERR_INVALID_ARG;
             }
             ch = &src->view_ring[0];
         }
         if (ch->chapter_uid < 0) {
-            src_entries_free(cfg->pal, src->str_pool, src->str_pool_from_large);
-            src_entries_free(cfg->pal, entries, from_large);
-            src_fast_free(cfg->pal, src);
+            wra_env_large_free(&cfg->env, src->str_pool, src->str_pool_from_large);
+            wra_env_large_free(&cfg->env, entries, from_large);
+            wra_env_fast_free(&cfg->env, src);
             return IKB_ERR_INVALID_ARG;
         }
         entries[i].chapter_uid = ch->chapter_uid;
@@ -572,9 +544,9 @@ ikb_err_t rd_source_weread_create(rd_source_weread_t **out_src,
 
         if (!src_str_pool_add(src, ch->title, sizeof(ch->title), &entries[i].title_off)
             || !src_str_pool_add(src, ch->tar, sizeof(ch->tar), &entries[i].tar_off)) {
-            src_entries_free(cfg->pal, src->str_pool, src->str_pool_from_large);
-            src_entries_free(cfg->pal, entries, from_large);
-            src_fast_free(cfg->pal, src);
+            wra_env_large_free(&cfg->env, src->str_pool, src->str_pool_from_large);
+            wra_env_large_free(&cfg->env, entries, from_large);
+            wra_env_fast_free(&cfg->env, src);
             return IKB_ERR_NOMEM;
         }
 
@@ -630,6 +602,14 @@ ikb_err_t rd_source_weread_create(rd_source_weread_t **out_src,
     return IKB_OK;
 }
 
+#if !defined(WRA_NO_IBR_PAL) && !defined(WRA_SKIP_IBR_PAL_CREATE)
+ikb_err_t rd_source_weread_create(rd_source_weread_t **out_src,
+                                  const rd_source_weread_cfg_t *cfg,
+                                  rd_source_t *out_rd_source) {
+    return rd_source_weread_create_via_pal(out_src, cfg, out_rd_source);
+}
+#endif
+
 void rd_source_weread_destroy(rd_source_weread_t *src) {
     if (src == NULL) {
         return;
@@ -637,10 +617,10 @@ void rd_source_weread_destroy(rd_source_weread_t *src) {
     while (src->open_head != NULL) {
         close_and_free_handle(src, src->open_head);
     }
-    const ibr_pal_t *pal = src->pal;
-    src_entries_free(pal, src->str_pool, src->str_pool_from_large);
-    src_entries_free(pal, src->entries, src->entries_from_large);
-    src_fast_free(pal, src);
+    wra_env_t env = src->env;
+    wra_env_large_free(&env, src->str_pool, src->str_pool_from_large);
+    wra_env_large_free(&env, src->entries, src->entries_from_large);
+    wra_env_fast_free(&env, src);
 }
 
 void rd_source_weread_detach_client(rd_source_weread_t *src) {

@@ -4,10 +4,14 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
+#ifndef WRA_NO_IBR_PAL
 #include "ibr_pal/ibr_pal.h"
+#endif
 #include "reader/rd_source.h"
 #include "weread/weread.h"
+#include "weread_app/wra_core.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -19,9 +23,9 @@ extern "C" {
  * Maps an immutable catalog snapshot (`wr_chapter_t[]`) for a fixed
  * `(wr_client_t *, account_vid, wr_book_t)` edition to `rd_source_t`:
  *   - Non-blocking `open_chapter`: resolves ready `.ikc` or `book.ikb` slice
- *     and opens it via `pal->fs.open_read` + `ikc_open_slice` (allowing
- *     multiple concurrent open handles on the same chapter index during
- *     `rd_session_reload_chapter` and zero-handle `pal->fs.detach_all`).
+ *     and opens it via `env.fs.open_read` (or stdio fallback) + `ikc_open_slice`
+ *     (allowing multiple concurrent open handles on the same chapter index
+ *     during `rd_session_reload_chapter` and zero-handle `pal->fs.detach_all`).
  *   - Returns `IKB_ERR_NOT_FOUND` for pending `.wrz` / `.wrc` / `book.epub`
  *     or uncached chapters so `rd_session` shows a placeholder and triggers
  *     background materialization.
@@ -38,6 +42,27 @@ typedef bool (*rd_wr_chapter_iter_fn)(uint32_t index,
                                       bool *out_has_meta,
                                       void *iter_ctx);
 
+typedef struct {
+    wra_env_t                env;
+    wr_client_t             *client;
+    const char              *account_vid;
+    const wr_book_t         *book;
+    const wr_chapter_t      *chapters;        /* optional when chapter_iter != NULL */
+    const rd_chapter_meta_t *initial_metas;   /* optional cached sizes/flags, length chapter_count */
+    rd_wr_chapter_iter_fn    chapter_iter;    /* optional zero-copy feeder when chapters == NULL */
+    void                    *chapter_iter_ctx;
+    uint32_t                 chapter_count;
+    const ikb_limits_t      *limits;          /* optional; NULL -> ikb_limits_default */
+    rd_wr_lock_fn            lock_client;     /* optional mutex around wr_client_t */
+    rd_wr_lock_fn            unlock_client;
+    void                    *lock_ctx;
+} rd_source_weread_env_cfg_t;
+
+ikb_err_t rd_source_weread_create_env(rd_source_weread_t **out_src,
+                                      const rd_source_weread_env_cfg_t *cfg,
+                                      rd_source_t *out_rd_source);
+
+#ifndef WRA_NO_IBR_PAL
 typedef struct {
     const ibr_pal_t         *pal;
     wr_client_t             *client;
@@ -57,6 +82,43 @@ typedef struct {
 ikb_err_t rd_source_weread_create(rd_source_weread_t **out_src,
                                   const rd_source_weread_cfg_t *cfg,
                                   rd_source_t *out_rd_source);
+
+static inline ikb_err_t rd_source_weread_create_via_pal(
+    rd_source_weread_t **out_src,
+    const rd_source_weread_cfg_t *cfg,
+    rd_source_t *out_rd_source) {
+    if (out_src != NULL) {
+        *out_src = NULL;
+    }
+    if (cfg == NULL || cfg->pal == NULL) {
+        return IKB_ERR_INVALID_ARG;
+    }
+    rd_source_weread_env_cfg_t ecfg;
+    memset(&ecfg, 0, sizeof(ecfg));
+    ecfg.env.fast_alloc.alloc  = cfg->pal->fast_alloc.alloc;
+    ecfg.env.fast_alloc.free   = cfg->pal->fast_alloc.free;
+    ecfg.env.fast_alloc.ctx    = cfg->pal->fast_alloc.ctx;
+    ecfg.env.large_alloc.alloc = cfg->pal->large_alloc.alloc;
+    ecfg.env.large_alloc.free  = cfg->pal->large_alloc.free;
+    ecfg.env.large_alloc.ctx   = cfg->pal->large_alloc.ctx;
+    ecfg.env.fs.open_read      = cfg->pal->fs.open_read;
+    ecfg.env.fs.close_io       = cfg->pal->fs.close_io;
+    ecfg.env.fs.ctx            = cfg->pal->fs.ctx;
+    ecfg.client                = cfg->client;
+    ecfg.account_vid           = cfg->account_vid;
+    ecfg.book                  = cfg->book;
+    ecfg.chapters              = cfg->chapters;
+    ecfg.initial_metas         = cfg->initial_metas;
+    ecfg.chapter_iter          = cfg->chapter_iter;
+    ecfg.chapter_iter_ctx      = cfg->chapter_iter_ctx;
+    ecfg.chapter_count         = cfg->chapter_count;
+    ecfg.limits                = cfg->limits;
+    ecfg.lock_client           = cfg->lock_client;
+    ecfg.unlock_client         = cfg->unlock_client;
+    ecfg.lock_ctx              = cfg->lock_ctx;
+    return rd_source_weread_create_env(out_src, &ecfg, out_rd_source);
+}
+#endif /* WRA_NO_IBR_PAL */
 
 void      rd_source_weread_destroy(rd_source_weread_t *src);
 void      rd_source_weread_detach_client(rd_source_weread_t *src);

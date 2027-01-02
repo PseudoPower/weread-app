@@ -4,19 +4,35 @@ cmake_minimum_required(VERSION 3.16)
 # 1) ESP-IDF component mode (ESP32-S31 / ESP32-S3 firmware integration)
 # ---------------------------------------------------------------------------
 if(ESP_PLATFORM)
-    idf_component_register(
-        SRCS
-            "src/rd_source_weread.c"
-            "src/weread_provider.c"
-        INCLUDE_DIRS
-            "include"
-        REQUIRES
-            libweread
-            ibreader
-            inkbook
-        PRIV_REQUIRES
-            freertos
-    )
+    if(WRA_ESP_CORE_ONLY OR CONFIG_WRA_CORE_ONLY)
+        idf_component_register(
+            SRCS
+                "src/wra_core.c"
+                "src/rd_source_weread.c"
+            INCLUDE_DIRS
+                "include"
+            REQUIRES
+                libweread
+                ibreader
+                inkbook
+        )
+        target_compile_definitions(${COMPONENT_LIB} PRIVATE WRA_NO_IBR_PAL=1)
+    else()
+        idf_component_register(
+            SRCS
+                "src/wra_core.c"
+                "src/rd_source_weread.c"
+                "src/weread_provider.c"
+            INCLUDE_DIRS
+                "include"
+            REQUIRES
+                libweread
+                ibreader
+                inkbook
+            PRIV_REQUIRES
+                freertos
+        )
+    endif()
     set_property(TARGET ${COMPONENT_LIB} PROPERTY C_STANDARD 11)
     target_compile_options(${COMPONENT_LIB} PRIVATE -Wall -Wextra -Wshadow)
     return()
@@ -105,17 +121,35 @@ if(NOT TARGET weread)
     add_subdirectory("${WEREAD_APP_LIBWEREAD_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/libweread" EXCLUDE_FROM_ALL)
 endif()
 
-# Core cross-platform WeRead provider & rd_source_weread adapter (< 512 B stack)
-add_library(weread_provider STATIC
+# Pure UI-free & PAL-independent WeRead business core (< 512 B stack)
+add_library(weread_core STATIC
+    src/wra_core.c
     src/rd_source_weread.c
+)
+add_library(weread_app::core ALIAS weread_core)
+target_include_directories(weread_core
+    PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include"
+)
+target_link_libraries(weread_core
+    PUBLIC ibreader::reader weread
+)
+target_compile_definitions(weread_core PRIVATE _POSIX_C_SOURCE=200809L WRA_NO_IBR_PAL=1)
+target_compile_options(weread_core PRIVATE ${WRA_STRICT_WARN_FLAGS})
+if(NOT WRA_SANITIZE AND NOT CMAKE_C_FLAGS MATCHES "fsanitize")
+    target_compile_options(weread_core PRIVATE -Wframe-larger-than=512)
+endif()
+
+# Core cross-platform WeRead provider & PAL adapter (< 512 B stack)
+add_library(weread_provider STATIC
     src/weread_provider.c
+    src/rd_source_weread_pal.c
 )
 add_library(weread_app::provider ALIAS weread_provider)
 target_include_directories(weread_provider
     PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include"
 )
 target_link_libraries(weread_provider
-    PUBLIC ibreader::sdk weread
+    PUBLIC weread_core ibreader::sdk weread
 )
 target_compile_definitions(weread_provider PRIVATE _POSIX_C_SOURCE=200809L)
 target_compile_options(weread_provider PRIVATE ${WRA_STRICT_WARN_FLAGS})
@@ -174,6 +208,22 @@ endif()
 
 if(WRA_BUILD_TESTS)
     enable_testing()
+
+    add_executable(test_weread_core
+        tests/test_weread_core.c
+    )
+    target_link_libraries(test_weread_core PRIVATE
+        weread_core
+        weread_posix
+        inkbook::ikb_port
+    )
+    target_compile_definitions(test_weread_core PRIVATE
+        _POSIX_C_SOURCE=200809L
+        WRA_NO_IBR_PAL=1
+    )
+    target_compile_options(test_weread_core PRIVATE ${WRA_STRICT_WARN_FLAGS})
+    add_test(NAME test_weread_core COMMAND test_weread_core)
+
     add_executable(test_weread_provider
         tests/test_weread_provider.c
     )

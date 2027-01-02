@@ -67,15 +67,23 @@ build_host() {
         "-I$src_dir/libs/reader/include"
         "-I$INKBOOK_DIR/libs/ikb/include"
     )
+    if [ -d "$src_dir/libs/core/include" ]; then
+        inc_flags+=("-I$src_dir/libs/core/include")
+    fi
     local san_flags=(
         -std=c11 -Wall -Wextra -Werror -Wpedantic -Wshadow
         -fsanitize=address,undefined -fno-omit-frame-pointer -g
     )
+    local extra_libs=()
+    if [ -f "$bld_dir/libibr_core.a" ]; then
+        extra_libs+=("$bld_dir/libibr_core.a")
+    fi
 
     "$CC_BIN" "${san_flags[@]}" "${inc_flags[@]}" \
         "$SCRIPT_DIR/weread_abi_matrix_runner.c" \
         "$bld_dir/libibr_pal_posix.a" \
         "$bld_dir/libibr_ui.a" \
+        ${extra_libs[@]+"${extra_libs[@]}"} \
         "$bld_dir/libreader.a" \
         "$bld_dir/libreader_app_adapters.a" \
         "$bld_dir/inkbook/libikb_port.a" \
